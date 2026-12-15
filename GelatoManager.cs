@@ -36,7 +36,8 @@ public sealed class GelatoManager(
     IUserDataManager userDataManager,
     RemuxDbService remuxDb,
     ItemIdLookup idLookup,
-    WatchStateMerge watchStateMerge
+    WatchStateMerge watchStateMerge,
+    KitsuTitles kitsuTitles
 )
 {
     public const string StreamTag = "gelato-stream";
@@ -513,6 +514,7 @@ public sealed class GelatoManager(
         }
 
         await EnrichMetaAsync(meta, ct).ConfigureAwait(false);
+        await kitsuTitles.NameAsync(meta, cfg.KitsuUrl, ct).ConfigureAwait(false);
 
         if (IntoBaseItem(meta) is not { } baseItem)
         {
@@ -3430,6 +3432,11 @@ public sealed class GelatoManager(
         {
             series.Status = SeriesStatusMap.ToJellyfin(meta.GetStatus());
         }
+
+        // No IMDb, TMDB or TVDB id and a placeholder name (see KitsuTitles): Jellyfin's providers
+        // would look it up by name and take another title's data. A locked item keeps its own.
+        if (meta.NoNameSearch)
+            item.IsLocked = true;
 
         item.IsVirtualItem = false;
         item.DateModified = DateTime.UtcNow;

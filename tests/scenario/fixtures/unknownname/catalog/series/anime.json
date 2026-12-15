@@ -1,0 +1,28 @@
+{
+ "metas": [
+  {
+   "id": "mal:91001",
+   "type": "series",
+   "name": "Unknown",
+   "releaseInfo": "2023-2023",
+   "status": "Ended",
+   "poster": "https://example.invalid/poster/mal-91001.jpg"
+  },
+  {
+   "id": "mal:91002",
+   "type": "series",
+   "name": "Real Donghua",
+   "releaseInfo": "2023-2023",
+   "status": "Ended",
+   "poster": "https://example.invalid/poster/mal-91002.jpg"
+  },
+  {
+   "id": "mal:91003",
+   "type": "series",
+   "name": "Unknown",
+   "releaseInfo": "2023-2023",
+   "status": "Ended",
+   "poster": "https://example.invalid/poster/mal-91003.jpg"
+  }
+ ]
+}

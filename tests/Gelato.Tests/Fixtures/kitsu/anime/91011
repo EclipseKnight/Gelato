@@ -1,0 +1,13 @@
+{
+ "data": {
+  "id": "91011",
+  "type": "anime",
+  "attributes": {
+   "canonicalTitle": "Kitsu Show Title",
+   "titles": {
+    "en_cn": "Kitsu Show Title",
+    "zh_cn": "标题"
+   }
+  }
+ }
+}

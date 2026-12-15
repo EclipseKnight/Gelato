@@ -1,0 +1,26 @@
+{
+ "meta": {
+  "id": "mal:91002",
+  "type": "series",
+  "name": "Real Donghua",
+  "releaseInfo": "2023-2023",
+  "status": "Ended",
+  "poster": "https://example.invalid/poster/mal-91002.jpg",
+  "videos": [
+   {
+    "id": "kitsu:91012:1",
+    "title": "Episode 1",
+    "season": 1,
+    "episode": 1,
+    "released": "2023-01-01T00:00:00.000Z"
+   },
+   {
+    "id": "kitsu:91012:2",
+    "title": "Episode 2",
+    "season": 1,
+    "episode": 2,
+    "released": "2023-01-02T00:00:00.000Z"
+   }
+  ]
+ }
+}

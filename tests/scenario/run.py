@@ -171,6 +171,7 @@ class Jellyfin:
         cfg.update({"Url": addon_url, "MoviePath": "/gelato/movies", "SeriesPath": "/gelato/series",
                     "RemuxDbEnabled": False, "RemuxDbContribute": False, "PreProbe": False,
                     "AnimeMappingUrl": addon_url + "/anime-list-full.json",
+                    "KitsuUrl": addon_url + "/kitsu",
                     "Catalogs": [
                         {"Id": "anime", "Type": "series", "Name": "Anime", "Enabled": True, "MaxItems": 100, "Url": ""},
                         {"Id": "films", "Type": "movie", "Name": "Films", "Enabled": True, "MaxItems": 100, "Url": ""}]})
@@ -848,6 +849,30 @@ def sc_exclude(jf, addon, c):
     c.eq("films after the list is cleared", sorted(m["Name"] for m in jf.items("Movie")), ["No Streams Film", "Slow Film"])
 
 
+def sc_unknownname(jf, addon, c):
+    """An entry with no IMDb, TMDB or TVDB id named "Unknown" takes its Kitsu title and is locked, so no
+    provider looks it up by that name; a real name stays as it is; without a Kitsu answer it keeps the
+    catalogue's data and is still locked."""
+    addon.stage = os.path.join(FIXTURES, "unknownname")
+    import_all(jf)
+
+    def state(kind):
+        out = []
+        for i in jf.items(kind):
+            full = jf.call("GET", f"/Items/{i['Id']}?userId={jf.admin}")
+            out.append((full["Name"], full.get("LockData", False), "Primary" in (full.get("ImageTags") or {})))
+        return sorted(out)
+    # (name, locked, has the catalogue's poster)
+    c.eq("series", state("Series"), [("Kitsu Show Title", True, True), ("Real Donghua", False, True), ("Unknown", True, True)])
+    c.eq("films", state("Movie"), [("Kitsu Film Title", True, True)])
+    c.eq("episodes", sorted((e.get("SeriesName"), e["Name"]) for e in jf.items("Episode")),
+         [("Kitsu Show Title", "Episode 1"), ("Kitsu Show Title", "Episode 2"),
+          ("Real Donghua", "Episode 1"), ("Real Donghua", "Episode 2"), ("Unknown", "Episode 1")])
+    c.true("Kitsu asked for the placeholder entries only",
+           sorted({r for r in addon.requests if r.startswith("kitsu/")}) == ["kitsu/anime/91011", "kitsu/anime/91013", "kitsu/anime/91014"])
+    repeat_check(jf, c)
+
+
 SCENARIOS = {
     "initiald": sc_initiald,
     "sharedtmdb": sc_sharedtmdb,
@@ -874,6 +899,7 @@ SCENARIOS = {
     "apikey": sc_apikey,
     "dupreport": sc_dupreport,
     "exclude": sc_exclude,
+    "unknownname": sc_unknownname,
 }
 
 

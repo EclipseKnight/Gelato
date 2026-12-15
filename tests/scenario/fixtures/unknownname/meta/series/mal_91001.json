@@ -1,0 +1,26 @@
+{
+ "meta": {
+  "id": "mal:91001",
+  "type": "series",
+  "name": "Unknown",
+  "releaseInfo": "2023-2023",
+  "status": "Ended",
+  "poster": "https://example.invalid/poster/mal-91001.jpg",
+  "videos": [
+   {
+    "id": "kitsu:91011:1",
+    "title": "Episode 1",
+    "season": 1,
+    "episode": 1,
+    "released": "2023-01-01T00:00:00.000Z"
+   },
+   {
+    "id": "kitsu:91011:2",
+    "title": "Episode 2",
+    "season": 1,
+    "episode": 2,
+    "released": "2023-01-02T00:00:00.000Z"
+   }
+  ]
+ }
+}

@@ -57,6 +57,12 @@ public class PluginConfiguration : BasePluginConfiguration
     public string AnimeMappingUrl { get; set; } =
         "https://raw.githubusercontent.com/Fribb/anime-lists/master/anime-list-full.json";
 
+    /// <summary>
+    /// Kitsu's API, asked for the title of an entry the catalogue named "Unknown" (see
+    /// <see cref="Services.KitsuTitles"/>).
+    /// </summary>
+    public string KitsuUrl { get; set; } = Services.KitsuTitles.DefaultUrl;
+
     /// <summary>When the last such pass finished (UTC). Set by the tree sync.</summary>
     /// <summary>Read once as a fallback; the time now lives in gelato/last-full-series-sync.txt.</summary>
     public DateTime? LastFullSeriesSync { get; set; }
@@ -236,6 +242,7 @@ public class UserConfig
             FileSplitSeasons = baseConfig.FileSplitSeasons,
             FullSeriesSyncDays = baseConfig.FullSeriesSyncDays,
             AnimeMappingUrl = baseConfig.AnimeMappingUrl,
+            KitsuUrl = baseConfig.KitsuUrl,
             LastFullSeriesSync = baseConfig.LastFullSeriesSync,
         };
     }

@@ -15,3 +15,4 @@ file at the same path, so `/meta/series/kitsu:12.json` is `<scenario>/meta/serie
 | `sharedimdb` | A show (`tt0000601`) and its OVA (`kitsu:603`) that carries the show's IMDb id |
 | `plainresources` | A manifest listing resources as plain names next to an object |
 | `streams` | Streams found, zero streams, broken JSON, addon errors listed as entries; delays and failures are set per test |
+| `kitsu` | Kitsu's API for entries the catalogue named "Unknown": a show, two films (one by its MAL id through `mappings`) and an entry whose Kitsu title is a placeholder too |
