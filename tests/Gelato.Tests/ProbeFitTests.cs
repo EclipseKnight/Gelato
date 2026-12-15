@@ -75,17 +75,41 @@ public class ProbeFitTests
     }
 
     [Theory]
-    // Real files describe their size within a few percent; the add-on's size is sometimes a whole
-    // pack's (seen at 8 %), which still fits. Placeholders describe 0.2 % or less.
-    [InlineData(0.08, true)]
-    [InlineData(0.011, true)]
-    [InlineData(0.009, false)]
-    [InlineData(0.002, false)]
-    public void RuntimeTimesBitrateMustBeAtLeastOnePercentOfTheFile(double share, bool fits)
+    // A probe under 2 minutes must describe at least 1 % of the file; placeholders describe 0.2 %
+    // or less. A probe of 2 minutes or more is never judged by the size alone.
+    [InlineData(0.5, 0.011, true)]
+    [InlineData(0.5, 0.009, false)]
+    [InlineData(1.9, 0.002, false)]
+    [InlineData(2.0, 0.002, true)]
+    [InlineData(47.0, 0.002, true)]
+    public void AShortProbeMustDescribeAtLeastOnePercentOfTheFile(double probeMinutes, double share, bool fits)
     {
-        var e = Real(); // 47:07 at 4.64 Mbit/s: about 1.64 GB
+        var e = Real() with { RunTimeTicks = (long)(probeMinutes * Min) };
         var described = e.RunTimeTicks / (double)TimeSpan.TicksPerSecond * e.TotalBitrate!.Value / 8;
         Assert.Equal(fits, MediaInfoCache.Misfit(e, (long)(described / share), null, null) is null);
+    }
+
+    [Fact]
+    public void ARealEpisodeKeyedToAWholePacksSizeFits()
+    {
+        // A 24-minute episode at 2.5 Mbit/s (450 MB), where the add-on gave the size of the
+        // 150-episode pack it is in (67.5 GB): the probe describes under 1 % of that.
+        var episode = Real() with { RunTimeTicks = 24 * Min, TotalBitrate = 2_500_000 };
+        const long packSize = 150L * 450_000_000;
+        const string name = "[Group] Long Show - 101 (1080p x264 AAC).mkv";
+        Assert.Null(MediaInfoCache.Misfit(episode, packSize, 24 * Min, name));
+
+        MediaInfoCache.Clear();
+        try
+        {
+            MediaInfoCache.Put($"pack:s{packSize}", episode);
+            Assert.NotNull(MediaInfoCache.GetFitting($"pack:s{packSize}", packSize, 24 * Min, name, out var why));
+            Assert.Null(why);
+        }
+        finally
+        {
+            MediaInfoCache.Clear();
+        }
     }
 
     [Theory]
@@ -162,11 +186,14 @@ public class ProbeFitTests
                     [$"bad:s{FileSize}"] = Placeholder(),
                     [$"good:s{FileSize}"] = Real(),
                     ["indexed:3"] = Placeholder(), // no size in the key: checked when read
+                    // A real 24-minute episode keyed to a 150-episode pack's size: kept.
+                    ["pack:s67500000000"] = Real() with { RunTimeTicks = 24 * Min, TotalBitrate = 2_500_000 },
                 })
             );
             MediaInfoCache.Init(dir);
             Assert.Null(MediaInfoCache.Get($"bad:s{FileSize}"));
             Assert.NotNull(MediaInfoCache.Get($"good:s{FileSize}"));
+            Assert.NotNull(MediaInfoCache.Get("pack:s67500000000"));
             Assert.NotNull(MediaInfoCache.Get("indexed:3"));
         }
         finally

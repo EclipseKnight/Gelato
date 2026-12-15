@@ -144,9 +144,10 @@ public static class MediaInfoCache
     /// <list type="bullet">
     /// <item>It runs less than a tenth of the title's runtime. A film in two parts or a double
     /// episode is half or twice; a placeholder is under a fiftieth of an episode.</item>
-    /// <item>Its runtime times its bitrate is under 1 % of the file's size as the add-on gave it.
-    /// Real files come within a few percent (8 % where the add-on gave a whole pack's size); the
-    /// placeholders seen came to 0.2 % or less.</item>
+    /// <item>It runs under 2 minutes, and its runtime times its bitrate is under 1 % of the file's
+    /// size as the add-on gave it. The placeholders seen came to 0.2 % or less. The add-on's size
+    /// is sometimes a whole pack's, where a real episode can come far under 1 %, so the size alone
+    /// never rejects a probe of normal length.</item>
     /// <item>It has no audio, while the release name names an audio format (FLAC, AAC, 5.1, ...).</item>
     /// </list>
     /// </summary>
@@ -163,7 +164,7 @@ public static class MediaInfoCache
             return null;
         if (titleRunTimeTicks is > 0 && runTimeTicks < titleRunTimeTicks.Value / 10)
             return $"runs {TimeSpan.FromTicks(runTimeTicks)}, the title {TimeSpan.FromTicks(titleRunTimeTicks.Value)}";
-        if (fileSize is > 0 && totalBitrate is > 0)
+        if (runTimeTicks < ShortProbe && fileSize is > 0 && totalBitrate is > 0)
         {
             var bytes = (double)runTimeTicks / TimeSpan.TicksPerSecond * totalBitrate.Value / 8;
             if (bytes < fileSize.Value / 100.0)
@@ -173,6 +174,10 @@ public static class MediaInfoCache
             return $"has no audio, while its name says {m.Value}";
         return null;
     }
+
+    /// <summary>Under this, a probe is short enough for the size rule (the playback path probes
+    /// such a source again too).</summary>
+    private static readonly long ShortProbe = TimeSpan.FromMinutes(2).Ticks;
 
     /// <inheritdoc cref="Misfit(long, int?, bool, long?, long?, string?)"/>
     public static string? Misfit(Entry e, long? fileSize, long? titleRunTimeTicks, string? filename) =>

@@ -934,14 +934,16 @@ def sc_placeholderprobe(jf, addon, c):
     # What a proxy answers for a file that isn't ready: 30 s of a still 720p picture, no audio.
     placeholder = os.path.join(stage, "placeholder.mp4")
     real = os.path.join(stage, "film.mkv")
-    ff = ["ffmpeg", "-v", "error", "-y"]
+    # Made with the ffmpeg the Jellyfin image ships, so the machine running this needs none.
+    ff = ["docker", "run", "--rm", "-v", f"{stage}:/out", "--entrypoint", "/usr/lib/jellyfin-ffmpeg/ffmpeg",
+          IMAGE, "-v", "error", "-y"]
     subprocess.run(ff + ["-f", "lavfi", "-i", "color=c=black:s=1280x720:r=1", "-t", "30",
                          "-c:v", "libx264", "-tune", "stillimage", "-pix_fmt", "yuv420p",
-                         "-movflags", "+faststart", placeholder], check=True)
+                         "-movflags", "+faststart", "/out/placeholder.mp4"], check=True)
     # The film: 10 minutes (its runtime in the meta) with sound.
     subprocess.run(ff + ["-f", "lavfi", "-i", "testsrc=s=160x90:r=5", "-f", "lavfi",
                          "-i", "sine=f=440:sample_rate=48000", "-t", "600", "-c:v", "libx264",
-                         "-preset", "ultrafast", "-c:a", "aac", "-b:a", "32k", real], check=True)
+                         "-preset", "ultrafast", "-c:a", "aac", "-b:a", "32k", "/out/film.mkv"], check=True)
     size = os.path.getsize(real)
     for film, h in hashes.items():
         name = f"Placeholder.Film.{film}.2020.1080p.BluRay.FLAC.x264.mkv"
@@ -980,8 +982,21 @@ def sc_placeholderprobe(jf, addon, c):
         return source(jf.call("GET", f"/Items/{films[film]['Id']}?userId={jf.admin}"))
 
     def play(film):
+        """Play after the stream rows' TTL. A source with no media streams is not probed yet (the
+        sync or the probe is still running, as it can be on a loaded machine, and the runtime is
+        still the meta's): ask again until it has some."""
         time.sleep(6)
-        return source(jf.call("POST", f"/Items/{films[film]['Id']}/PlaybackInfo?userId={jf.admin}", {}))
+        end = time.time() + 120
+        while True:
+            try:
+                info = jf.call("POST", f"/Items/{films[film]['Id']}/PlaybackInfo?userId={jf.admin}", {})
+            except TimeoutError:  # the probe itself can outlast one request on a loaded machine
+                info = {}
+                if time.time() > end:
+                    raise
+            if (info.get("MediaSources") or [{}])[0].get("MediaStreams") or time.time() > end:
+                return source(info)
+            time.sleep(2)
 
     clip = (30, False, "mov,mp4,m4a,3gp,3g2,mj2")
     whole = (600, True, "mkv")
