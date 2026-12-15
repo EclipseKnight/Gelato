@@ -62,6 +62,15 @@ public static class MediaInfoCache
         return size is > 0 ? $"{hash}:s{size}" : null;
     }
 
+    /// <summary>The file size a "hash:s123" key holds, or null.</summary>
+    private static long? SizeOf(string key)
+    {
+        var i = key.LastIndexOf(":s", StringComparison.Ordinal);
+        return i >= 0 && long.TryParse(key.AsSpan(i + 2), System.Globalization.NumberStyles.None, System.Globalization.CultureInfo.InvariantCulture, out var size)
+            ? size
+            : null;
+    }
+
     public static void Init(string folder)
     {
         lock (FileLock)
@@ -75,8 +84,9 @@ public static class MediaInfoCache
                 if (File.Exists(file))
                     foreach (var (k, e) in JsonSerializer.Deserialize<Dictionary<string, Entry>>(File.ReadAllText(file)) ?? [])
                     {
-                        // "hash:-" keys (no file index) gave every file of a pack one entry.
-                        if (!k.EndsWith(":-", StringComparison.Ordinal))
+                        // "hash:-" keys (no file index) gave every file of a pack one entry. A
+                        // placeholder clip an older build cached goes by the size in its key.
+                        if (!k.EndsWith(":-", StringComparison.Ordinal) && Misfit(e, SizeOf(k), null, null) is null)
                             Entries[k] = e;
                     }
             }
@@ -103,11 +113,96 @@ public static class MediaInfoCache
         return e;
     }
 
+    /// <summary>
+    /// The entry when it fits the file (<see cref="Misfit(Entry, long?, long?, string?)"/>). One
+    /// that doesn't is removed, so the file is probed again, and <paramref name="dropped"/> says why.
+    /// </summary>
+    public static Entry? GetFitting(
+        string? key,
+        long? fileSize,
+        long? titleRunTimeTicks,
+        string? filename,
+        out string? dropped
+    )
+    {
+        dropped = null;
+        if (Get(key) is not { } e)
+            return null;
+        dropped = Misfit(e, fileSize, titleRunTimeTicks, filename);
+        if (dropped is null)
+            return e;
+        if (Entries.TryRemove(key!, out _))
+            Changed();
+        return null;
+    }
+
+    /// <summary>
+    /// Why a probe can't describe the file it was asked for, or null when it may. A debrid proxy
+    /// answers a file that isn't ready with a placeholder clip (seen: 8 s at about 410 kbit/s, and
+    /// 30 s at about 5 kbit/s; 720p H.264 in mp4, no audio), and the probe then describes the clip.
+    /// A rule needs its facts: an unknown runtime, size or name never counts against the probe.
+    /// <list type="bullet">
+    /// <item>It runs less than a tenth of the title's runtime. A film in two parts or a double
+    /// episode is half or twice; a placeholder is under a fiftieth of an episode.</item>
+    /// <item>Its runtime times its bitrate is under 1 % of the file's size as the add-on gave it.
+    /// Real files come within a few percent (8 % where the add-on gave a whole pack's size); the
+    /// placeholders seen came to 0.2 % or less.</item>
+    /// <item>It has no audio, while the release name names an audio format (FLAC, AAC, 5.1, ...).</item>
+    /// </list>
+    /// </summary>
+    public static string? Misfit(
+        long runTimeTicks,
+        int? totalBitrate,
+        bool hasAudio,
+        long? fileSize,
+        long? titleRunTimeTicks,
+        string? filename
+    )
+    {
+        if (runTimeTicks <= 0)
+            return null;
+        if (titleRunTimeTicks is > 0 && runTimeTicks < titleRunTimeTicks.Value / 10)
+            return $"runs {TimeSpan.FromTicks(runTimeTicks)}, the title {TimeSpan.FromTicks(titleRunTimeTicks.Value)}";
+        if (fileSize is > 0 && totalBitrate is > 0)
+        {
+            var bytes = (double)runTimeTicks / TimeSpan.TicksPerSecond * totalBitrate.Value / 8;
+            if (bytes < fileSize.Value / 100.0)
+                return $"describes {bytes:0} bytes of a {fileSize.Value}-byte file";
+        }
+        if (!hasAudio && !string.IsNullOrEmpty(filename) && AudioInName.Match(filename) is { Success: true } m)
+            return $"has no audio, while its name says {m.Value}";
+        return null;
+    }
+
+    /// <inheritdoc cref="Misfit(long, int?, bool, long?, long?, string?)"/>
+    public static string? Misfit(Entry e, long? fileSize, long? titleRunTimeTicks, string? filename) =>
+        Misfit(
+            e.RunTimeTicks,
+            e.TotalBitrate,
+            e.Streams.Any(s => s.Type == MediaStreamType.Audio),
+            fileSize,
+            titleRunTimeTicks,
+            filename
+        );
+
+    private static readonly System.Text.RegularExpressions.Regex AudioInName = new(
+        @"(?<![a-z0-9])(?:e-?ac-?3|ac-?3|aac|ddp|dd\+|dd|dts(?:-?hd)?|truehd|atmos|flac|opus|mp3|l?pcm|dual[ ._-]?audio)(?![a-z])"
+            + @"|(?<![a-z0-9.])[257]\.[01](?![0-9])",
+        System.Text.RegularExpressions.RegexOptions.IgnoreCase
+            | System.Text.RegularExpressions.RegexOptions.CultureInvariant
+    );
+
     public static void Put(string key, Entry entry)
     {
         entry.LastUsedUtc = DateTime.UtcNow;
         Entries[key] = entry;
         Trim(MaxEntries);
+        Changed();
+    }
+
+    /// <summary>Writes the file, or at most a minute later (<see cref="SaveEvery"/>).</summary>
+    private static void Changed()
+    {
         var now = DateTime.UtcNow;
         if (SaveDue(_lastSave, now))
         {

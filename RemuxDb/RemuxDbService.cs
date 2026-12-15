@@ -145,7 +145,24 @@ public sealed class RemuxDbService(
     /// <summary>Fills the row from a probe of the same file kept on this server.</summary>
     private PendingMediaInfo? FromCache(Video row, StreamIdentity identity, Video primary)
     {
-        if (Gelato.Services.MediaInfoCache.Get(CacheKey(identity)) is not { } e)
+        var key = CacheKey(identity);
+        var e = Gelato.Services.MediaInfoCache.GetFitting(
+            key,
+            identity.Size,
+            primary.RunTimeTicks,
+            identity.Filename ?? row.GelatoData<string>("filename"),
+            out var dropped
+        );
+        if (dropped is not null)
+        {
+            log.LogInformation(
+                "Dropped the media-info cache entry {Key} of {Row}: it {Why}, likely a placeholder clip; the file is probed again",
+                key,
+                row.Id,
+                dropped
+            );
+        }
+        if (e is null)
             return null;
         if (primary.RunTimeTicks is > 0 && !RemuxDbMapper.RuntimeFits(e.RunTimeTicks, primary.RunTimeTicks))
             return null;
@@ -174,7 +191,8 @@ public sealed class RemuxDbService(
 
     /// <summary>
     /// Called after a row's stream was probed: marks its media info as probed and queues it for
-    /// RemuxDB when the file's torrent is known. False when the probe found no video.
+    /// RemuxDB when the file's torrent is known. False when the probe found no video, or found a
+    /// clip that can't be the file (<see cref="Gelato.Services.MediaInfoCache.Misfit(long, int?, bool, long?, long?, string?)"/>).
     /// <paramref name="fromCache"/>: the row played on the media-info cache, read before the probe.
     /// </summary>
     public bool OnProbed(Video row, LibraryOptions libraryOptions, bool fromCache = false)
@@ -185,15 +203,40 @@ public sealed class RemuxDbService(
         if (row.RunTimeTicks is not > 0 || streams.All(s => s.Type != MediaStreamType.Video))
             return false;
 
-        var wasRemuxDb = row.GelatoData<string>("mediaInfo") == SourceRemuxDb;
-        row.SetGelatoData("mediaInfo", SourceProbe);
-
         var identity = new StreamIdentity(
             row.GelatoData<string>("infoHash"),
             row.GelatoData<int?>("fileIdx"),
             row.GelatoData<long?>("size"),
             null
         );
+        var expected = row.PrimaryVersionId is { } owner
+            ? libraryManager.GetItemById(owner)?.RunTimeTicks
+            : null;
+
+        // A placeholder clip the stream answered while its file wasn't ready: not the file, like a
+        // dead link. Neither cached nor sent, and the row's earlier media info is kept.
+        if (
+            Gelato.Services.MediaInfoCache.Misfit(
+                row.RunTimeTicks.Value,
+                row.TotalBitrate,
+                fileStreams.Any(s => s.Type == MediaStreamType.Audio),
+                identity.Size,
+                expected,
+                row.GelatoData<string>("filename")
+            )
+            is { } misfit
+        )
+        {
+            log.LogInformation(
+                "Probe of {Row} doesn't fit its file: it {Why}, likely a placeholder clip; not cached, probed again later",
+                row.Id,
+                misfit
+            );
+            return false;
+        }
+
+        var wasRemuxDb = row.GelatoData<string>("mediaInfo") == SourceRemuxDb;
+        row.SetGelatoData("mediaInfo", SourceProbe);
         if (CacheKey(identity) is { } key)
         {
             Gelato.Services.MediaInfoCache.Put(
@@ -221,9 +264,6 @@ public sealed class RemuxDbService(
 
         // Addons list trailers and samples under a title too (a teaser as its own release). Only
         // a file as long as the title is the title: one without a known runtime is not sent.
-        var expected = row.PrimaryVersionId is { } owner
-            ? libraryManager.GetItemById(owner)?.RunTimeTicks
-            : null;
         if (!RemuxDbMapper.RuntimeFits(row.RunTimeTicks.Value, expected))
         {
             log.LogDebug(

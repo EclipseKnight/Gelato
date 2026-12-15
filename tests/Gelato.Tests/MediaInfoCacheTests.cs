@@ -4,6 +4,8 @@ using Xunit;
 
 namespace Gelato.Tests;
 
+// The cache is static: tests that fill it run one at a time.
+[Collection("Media-info cache")]
 public class MediaInfoCacheTests
 {
     private static MediaInfoCache.Entry E(long ticks) =>
