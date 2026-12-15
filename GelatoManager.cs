@@ -626,7 +626,25 @@ public sealed class GelatoManager(
 
     /// <summary>The exclude-list entry this title matches, or null.</summary>
     public static string? IsExcluded(PluginConfiguration cfg, StremioMeta meta) =>
-        ExcludeList.Match(ExcludeList.Parse(cfg.ExcludedIds), meta.Id, meta.GetProviderIds());
+        IsExcluded(ExcludeList.Parse(cfg.ExcludedIds), meta);
+
+    private static string? IsExcluded(HashSet<string> excluded, StremioMeta meta) =>
+        ExcludeList.Match(
+            excluded,
+            meta.Id,
+            meta.GetProviderIds(),
+            meta.Type is StremioMediaType.Movie or StremioMediaType.Series ? meta.Type.ToString().ToLowerInvariant() : null
+        );
+
+    /// <summary>
+    /// The add-on's results without the titles on the exclude list, in their order. Such a title is
+    /// never created, so a search result for it opens nothing ("Item not found").
+    /// </summary>
+    public static List<StremioMeta> WithoutExcluded(PluginConfiguration cfg, IEnumerable<StremioMeta> metas)
+    {
+        var excluded = ExcludeList.Parse(cfg.ExcludedIds);
+        return excluded.Count == 0 ? metas.ToList() : metas.Where(m => IsExcluded(excluded, m) is null).ToList();
+    }
 
     /// <summary>Whether the anime mapping links this catalogue entry to a later season (2 and up) of a show.</summary>
     public async Task<bool> IsMappedSeasonAsync(PluginConfiguration cfg, StremioMeta meta, CancellationToken ct)

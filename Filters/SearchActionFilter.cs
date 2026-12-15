@@ -395,6 +395,11 @@ public class SearchActionFilter(
         if (failures.Count > 0 && failures.Count == tasks.Count)
             ExceptionDispatchInfo.Capture(failures[0]).Throw();
 
+        // A title on the exclude list is never created, so its result would open "Item not found",
+        // and it came before the title the list keeps. The library's own copy, if there is one, is
+        // still found by the library search.
+        results = GelatoManager.WithoutExcluded(cfg, results);
+
         var filterUnreleased = cfg.FilterUnreleased;
         var bufferDays = cfg.FilterUnreleasedBufferDays;
 
