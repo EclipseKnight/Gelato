@@ -825,6 +825,14 @@ public class StremioMeta
     public DateTime? FirstAired { get; set; }
     public Guid? Guid { get; set; }
 
+    /// <summary>
+    /// The entry has no IMDb, TMDB or TVDB id and came with a placeholder name
+    /// (<see cref="Services.KitsuTitles"/>): its item is locked, so Jellyfin's providers can't
+    /// match another title by name. Set by Gelato, never read from the addon.
+    /// </summary>
+    [JsonIgnore]
+    public bool NoNameSearch { get; set; }
+
     public string? TvdbEpisodeId()
     {
         if (!Uri.TryCreate(Thumbnail, UriKind.Absolute, out var uri))
@@ -1594,6 +1602,9 @@ public class StremioBehaviorHints
     public string? VideoHash { get; set; }
     public long? VideoSize { get; set; }
     public string? Filename { get; set; }
+
+    /// <summary>A film's video id; an anime catalogue gives its Kitsu id here (<c>kitsu:49524</c>).</summary>
+    public string? DefaultVideoId { get; set; }
     public bool Configurable { get; set; }
     public bool ConfigurationRequired { get; set; }
 }

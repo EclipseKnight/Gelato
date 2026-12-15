@@ -1,0 +1,32 @@
+{
+ "data": [
+  {
+   "id": "343702",
+   "type": "mappings",
+   "attributes": {
+    "externalSite": "myanimelist/anime",
+    "externalId": "91005"
+   },
+   "relationships": {
+    "item": {
+     "data": {
+      "type": "anime",
+      "id": "91016"
+     }
+    }
+   }
+  }
+ ],
+ "included": [
+  {
+   "id": "91016",
+   "type": "anime",
+   "attributes": {
+    "canonicalTitle": "Kitsu Mapped Film",
+    "titles": {
+     "en_cn": "Kitsu Mapped Film"
+    }
+   }
+  }
+ ]
+}

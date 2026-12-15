@@ -1,0 +1,13 @@
+{
+ "data": {
+  "id": "91014",
+  "type": "anime",
+  "attributes": {
+   "canonicalTitle": "Kitsu Film Title",
+   "titles": {
+    "en_cn": "Kitsu Film Title",
+    "zh_cn": "标题"
+   }
+  }
+ }
+}
