@@ -1,7 +1,7 @@
 ---
 name: "Gelato"
 guid: "94EA4E14-8163-4989-96FE-0A2094BC2D6A"
-version: "0.26.22.124"
+version: "0.26.22.125"
 targetAbi: "12.1.0.0"
 framework: "net10.0"
 owner: "lstb1t"
@@ -14,7 +14,7 @@ category: "General"
 # The card in the plugin catalog; Jellyfin downloads it when it reads the repository.
 imageUrl: "https://raw.githubusercontent.com/lostb1t/Gelato/main/banner.png"
 changelog: >
-  Altffour build 0.26.22.124 on upstream main e4ff1b8 (v0.26.22.0 and later fixes, Jellyfin
+  Altffour build 0.26.22.125 on upstream main e4ff1b8 (v0.26.22.0 and later fixes, Jellyfin
   12.1): deterministic stream identity (upstream PR #142); JSON converters use TrySkip (fixes
   seasonPosters/enum parse failures under DeserializeAsync); search-result posters are resized
   like library images. A stream sync that finds no streams is remembered per user for
@@ -120,3 +120,13 @@ changelog: >
   keeps. A library item that matches is still found by the library search. An exclude-list entry
   may start with "series:" or "movie:" (series:tt1234567) to hold for that type only, for a series
   and a film that share an IMDb id; entries without one hold for both, as before.
+  A probe that can't be its file is not kept in the media-info cache: one that runs under a tenth
+  of the title's runtime, that runs under 2 minutes while its runtime times bitrate is under 1 % of
+  the file's size, or that has no audio while the release name names an audio format. The size
+  alone never rejects a probe of normal length, since the add-on's size is sometimes a whole
+  pack's. That is what a debrid proxy's
+  placeholder clip for a file that isn't ready looks like (8 or 30 s of silent 720p video), and a
+  cached one made clients play the real file as if it were that clip. The row keeps its earlier
+  tracks (none for a new row), so the next playback probes the file again, and a pre-probe waits
+  30 minutes. A cache entry that fails the same check when it is read is dropped and the file is
+  probed again; on start, cached placeholders are dropped by the file size in their key.

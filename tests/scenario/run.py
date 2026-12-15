@@ -35,6 +35,7 @@ class Addon:
         self.delay = 0.0
         self.delays = {}  # path prefix -> seconds, on top of delay
         self.requests = []
+        self.media = {}  # path -> a video file served for it (with Range), for probes
         addon = self
 
         class H(http.server.BaseHTTPRequestHandler):
@@ -46,6 +47,8 @@ class Addon:
                 addon.requests.append(path)
                 if ".." in path.split("/"):
                     return self.send(400, b"{}")
+                if path in addon.media:
+                    return self.send_media(addon.media[path])
                 if addon.delay and path.startswith("stream/"):
                     time.sleep(addon.delay)
                 for prefix, secs in list(addon.delays.items()):
@@ -69,6 +72,32 @@ class Addon:
                 self.send_header("Content-Length", str(len(body)))
                 self.end_headers()
                 self.wfile.write(body)
+
+            def send_media(self, file):
+                with open(file, "rb") as fh:
+                    body = fh.read()
+                start, end = 0, len(body) - 1
+                rng = (self.headers.get("Range") or "").removeprefix("bytes=").split("-")
+                ranged = len(rng) == 2 and rng[0].isdigit()
+                if ranged:
+                    start = int(rng[0])
+                    end = min(int(rng[1]), end) if rng[1].isdigit() else end
+                    if start > end:
+                        self.send_response(416)
+                        self.send_header("Content-Range", f"bytes */{len(body)}")
+                        self.end_headers()
+                        return
+                self.send_response(206 if ranged else 200)
+                self.send_header("Content-Type", "video/mp4" if file.endswith(".mp4") else "video/x-matroska")
+                self.send_header("Accept-Ranges", "bytes")
+                self.send_header("Content-Length", str(end - start + 1))
+                if ranged:
+                    self.send_header("Content-Range", f"bytes {start}-{end}/{len(body)}")
+                self.end_headers()
+                try:
+                    self.wfile.write(body[start:end + 1])
+                except (BrokenPipeError, ConnectionResetError):
+                    pass  # ffprobe stops reading once it has what it needs
 
         self.server = http.server.ThreadingHTTPServer((BRIDGE, 0), H)
         self.url = f"http://{BRIDGE}:{self.server.server_address[1]}"
@@ -895,6 +924,121 @@ def sc_unknownname(jf, addon, c):
     repeat_check(jf, c)
 
 
+def sc_placeholderprobe(jf, addon, c):
+    """A probe of a debrid proxy's placeholder clip is not cached; one already cached is dropped when read."""
+    stage = os.path.join(jf.work, "placeholderprobe-stage")
+    shutil.copytree(os.path.join(FIXTURES, "placeholderprobe"), stage, dirs_exist_ok=True)
+    addon.stage = stage
+    first, cached = "tt0000961", "tt0000962"
+    hashes = {first: "61" * 20, cached: "62" * 20}
+    # What a proxy answers for a file that isn't ready: 30 s of a still 720p picture, no audio.
+    placeholder = os.path.join(stage, "placeholder.mp4")
+    real = os.path.join(stage, "film.mkv")
+    # Made with the ffmpeg the Jellyfin image ships, so the machine running this needs none.
+    ff = ["docker", "run", "--rm", "-v", f"{stage}:/out", "--entrypoint", "/usr/lib/jellyfin-ffmpeg/ffmpeg",
+          IMAGE, "-v", "error", "-y"]
+    subprocess.run(ff + ["-f", "lavfi", "-i", "color=c=black:s=1280x720:r=1", "-t", "30",
+                         "-c:v", "libx264", "-tune", "stillimage", "-pix_fmt", "yuv420p",
+                         "-movflags", "+faststart", "/out/placeholder.mp4"], check=True)
+    # The film: 10 minutes (its runtime in the meta) with sound.
+    subprocess.run(ff + ["-f", "lavfi", "-i", "testsrc=s=160x90:r=5", "-f", "lavfi",
+                         "-i", "sine=f=440:sample_rate=48000", "-t", "600", "-c:v", "libx264",
+                         "-preset", "ultrafast", "-c:a", "aac", "-b:a", "32k", "/out/film.mkv"], check=True)
+    size = os.path.getsize(real)
+    for film, h in hashes.items():
+        name = f"Placeholder.Film.{film}.2020.1080p.BluRay.FLAC.x264.mkv"
+        with open(os.path.join(stage, "stream", "movie", f"{film}.json"), "w") as fh:
+            json.dump({"streams": [{
+                "name": "Probe Stream", "title": name, "url": f"{addon.url}/media/{film}.mkv",
+                "behaviorHints": {"filename": name, "videoSize": size},
+                "streamData": {"torrent": {"infoHash": h, "fileIdx": 0}, "size": size, "filename": name}}]}, fh)
+    cache_file = os.path.join(jf.work, "config", "data", "gelato", "media-info-cache.json")
+
+    def cache():
+        if not os.path.isfile(cache_file):
+            return {}
+        with open(cache_file) as fh:
+            return json.load(fh)
+
+    def described(entry):
+        """Runtime in seconds and whether it has audio (MediaStreamType.Audio is 0)."""
+        return round(entry["RunTimeTicks"] / 1e7), any(s.get("Type") == 0 for s in entry["Streams"])
+
+    set_config(jf, StreamTTL=5)
+    import_all(jf)
+    films = {m["ProviderIds"].get("Stremio") or m["ProviderIds"].get("Imdb"): m for m in jf.items("Movie")}
+    c.eq("films imported", sorted(films), [first, cached])
+    if len(films) != 2:
+        return
+
+    def source(info):
+        src = (info.get("MediaSources") or [{}])[0]
+        return (round((src.get("RunTimeTicks") or 0) / 1e7),
+                any(s.get("Type") == "Audio" for s in src.get("MediaStreams") or []),
+                src.get("Container"))
+
+    def details(film):
+        time.sleep(6)  # past StreamTTL: the read syncs the streams again
+        return source(jf.call("GET", f"/Items/{films[film]['Id']}?userId={jf.admin}"))
+
+    def play(film):
+        """Play after the stream rows' TTL. A source with no media streams is not probed yet (the
+        sync or the probe is still running, as it can be on a loaded machine, and the runtime is
+        still the meta's): ask again until it has some."""
+        time.sleep(6)
+        end = time.time() + 120
+        while True:
+            try:
+                info = jf.call("POST", f"/Items/{films[film]['Id']}/PlaybackInfo?userId={jf.admin}", {})
+            except TimeoutError:  # the probe itself can outlast one request on a loaded machine
+                info = {}
+                if time.time() > end:
+                    raise
+            if (info.get("MediaSources") or [{}])[0].get("MediaStreams") or time.time() > end:
+                return source(info)
+            time.sleep(2)
+
+    clip = (30, False, "mov,mp4,m4a,3gp,3g2,mj2")
+    whole = (600, True, "mkv")
+
+    # An entry an older build cached for the second film, whose meta gives no runtime: the
+    # placeholder's details, keyed to the real file.
+    jf.stop()
+    os.makedirs(os.path.dirname(cache_file), exist_ok=True)
+    seeded = cache()
+    seeded[f"{hashes[cached]}:0"] = {
+        "RunTimeTicks": 300_000_000, "Container": clip[2], "Size": None,
+        "TotalBitrate": 4908, "Width": 1280, "Height": 720, "DefaultVideoStreamIndex": 0,
+        "HasSubtitles": False, "Streams": [{"Type": 1, "Index": 0, "Codec": "h264", "Width": 1280, "Height": 720}],
+        "LastUsedUtc": "2026-12-15T00:00:00Z"}
+    with open(cache_file, "w") as fh:
+        json.dump(seeded, fh)
+    jf.resume()
+    addon.media = {f"media/{first}.mkv": placeholder, f"media/{cached}.mkv": real}
+
+    shown = details(cached)[:2]  # runtime and audio; the details shorten the container
+    c.true(f"the details don't offer the cached placeholder clip (got {shown})", shown != clip[:2])
+    c.true("the cached placeholder dropped when read",
+           any("Dropped the media-info cache entry" in l and hashes[cached] in l for l in jf.all_log()))
+    c.eq("Play probes the real file", play(cached), whole)
+
+    # The first probe of the other film gets the placeholder. What plays is the clip, as before,
+    # but the cache doesn't keep it (checked after a restart, which writes what the cache holds),
+    # and the next Play probes the file again.
+    c.eq("the first probe gets the placeholder", play(first), clip)
+    c.true("the placeholder probe logged as not fitting", any("doesn't fit its file" in l for l in jf.all_log()))
+    jf.restart(); jf.login()
+    c.true("the placeholder not cached", f"{hashes[first]}:0" not in cache())
+    addon.media[f"media/{first}.mkv"] = real
+    c.eq("the next Play probes the real file", play(first), whole)
+
+    jf.restart(); jf.login()
+    c.eq("the cache holds the real file for both films",
+         {k: described(v) for k, v in cache().items()},
+         {f"{hashes[first]}:0": (600, True), f"{hashes[cached]}:0": (600, True)})
+    repeat_check(jf, c)
+
+
 SCENARIOS = {
     "initiald": sc_initiald,
     "sharedtmdb": sc_sharedtmdb,
@@ -923,6 +1067,7 @@ SCENARIOS = {
     "exclude": sc_exclude,
     "searchexclude": sc_searchexclude,
     "unknownname": sc_unknownname,
+    "placeholderprobe": sc_placeholderprobe,
 }
 
 

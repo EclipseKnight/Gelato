@@ -34,6 +34,7 @@ data folder). The run refuses to start if the port is in use.
 | `reattach` | A deleted film comes back while it already holds a newer row for the same keys (set up in the stopped server's database): the newer row stays, nothing is left parked, no warning |
 | `searchexclude` | A title on the exclude list is left out of Jellyfin's search where the add-on's search answer has it, ahead of the show the list keeps; a show the library doesn't have is still found; a `series:` entry leaves out the series and not the film that shares its IMDb id, in search and in the import |
 | `unknownname` | A show and a film with only a MAL id named "Unknown" take their Kitsu title and are locked (no provider looks them up by that name), keeping the catalogue's poster and episodes; a show with a real name is unchanged and Kitsu isn't asked; a show Kitsu has no answer for keeps "Unknown" and is still locked |
+| `placeholderprobe` | A probe that gets a debrid proxy's placeholder clip (30 s, silent, for a 10-minute film whose release name says FLAC) is not cached and the next Play probes the file again; a placeholder an older build cached for a film without a known runtime is dropped when read, so the film's details don't offer the clip, and Play probes the real file; after a restart the cache holds the real file for both |
 
 No scenario is expected to fail, so `KNOWN` in `run.py` is empty: a failing scenario is printed
 as FAIL with its failures and the run exits with 1. A scenario that has to fail until a fix lands

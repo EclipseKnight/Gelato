@@ -868,11 +868,12 @@ public sealed class MediaSourceManagerDecorator(
                             owner is Video probedRow
                             && probedRow.HasStreamTag()
                             && !remuxDb.OnProbed(probedRow, libraryOptions, fromCache)
-                            && remuxDbStreams is not null
                         )
                         {
-                            // A dead link: keep RemuxDB's or the cache's, and try again on the next playback.
-                            remuxDb.RestoreStreams(owner.Id, remuxDbStreams);
+                            // A dead link or a placeholder clip: keep RemuxDB's or the cache's, or
+                            // none (a clip's video track would make the row look probed), and try
+                            // again on the next playback.
+                            remuxDb.RestoreStreams(owner.Id, remuxDbStreams ?? []);
                         }
                     },
                     ct
