@@ -48,8 +48,9 @@ public class PluginConfiguration : BasePluginConfiguration
     public bool FileSplitSeasons { get; set; } = true;
 
     /// <summary>
-    /// Titles that are never created (one id each: tt…, kitsu:…, mal:…, tmdb:…, tvdb:…, with an
-    /// optional "# note"). Filled in by hand; a deleted title is not added automatically.
+    /// Titles that are never created or shown in search (one id each: tt…, kitsu:…, mal:…, tmdb:…,
+    /// tvdb:…, with an optional "# note"; "series:" or "movie:" in front holds for that type only).
+    /// Filled in by hand; a deleted title is not added automatically.
     /// </summary>
     public string[] ExcludedIds { get; set; } = [];
 

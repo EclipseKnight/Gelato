@@ -1,0 +1,19 @@
+{
+ "meta": {
+  "id": "tt0000501",
+  "type": "series",
+  "name": "Drift (copy)",
+  "releaseInfo": "2020-",
+  "status": "Ended",
+  "poster": "",
+  "videos": [
+   {
+    "id": "tt0000501:1:1",
+    "title": "Episode 1",
+    "season": 1,
+    "episode": 1,
+    "released": "2020-01-01T00:00:00.000Z"
+   }
+  ]
+ }
+}

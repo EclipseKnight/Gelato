@@ -302,7 +302,7 @@
           <div id="dupSummary" class="fieldDescription"></div>
           <div id="dupList"></div>
           <h3 class="sectionTitle" style="margin-top: 1.5em;">Exclude list</h3>
-          <div class="fieldDescription">Stremio id, IMDb id (tt…) or provider:id (kitsu:12, tvdb:123). Text after a # is a note.</div>
+          <div class="fieldDescription">Stremio id, IMDb id (tt…) or provider:id (kitsu:12, tvdb:123). An excluded title is not imported and not shown in search. Put series: or movie: in front (series:tt1234567) to exclude only that type, for a series and a film that share an IMDb id. Text after a # is a note.</div>
           <div style="display: flex; gap: .6em; align-items: center; margin: .6em 0;">
             <input is="emby-input" type="text" id="txtDupExclude" placeholder="tt1234567 # why" style="flex: 1;" />
             <button id="btnDupExclude" is="emby-button" type="button" class="raised emby-button"><span>Add</span></button>

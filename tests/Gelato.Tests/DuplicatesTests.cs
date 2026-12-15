@@ -39,6 +39,52 @@ public class ExcludeListTests
     }
 
     [Fact]
+    public void A_typed_entry_matches_only_that_type()
+    {
+        // A series and a film can share an IMDb id (Initial D and its films): "series:" excludes the series only.
+        var set = ExcludeList.Parse(["series:tt7941838 # empty copy", "movie:kitsu:12"]);
+        var none = new Dictionary<string, string>();
+        Assert.Equal("series:tt7941838", ExcludeList.Match(set, "tt7941838", none, "series"));
+        Assert.Null(ExcludeList.Match(set, "tt7941838", none, "movie"));
+        Assert.Null(ExcludeList.Match(set, "tt7941838", none));
+        Assert.Equal("movie:kitsu:12", ExcludeList.Match(set, "tt1", new Dictionary<string, string> { ["Kitsu"] = "12" }, "MOVIE"));
+        Assert.Null(ExcludeList.Match(set, "kitsu:12", none, "series"));
+    }
+
+    [Fact]
+    public void An_untyped_entry_matches_every_type()
+    {
+        var set = ExcludeList.Parse(["tt7941838"]);
+        var none = new Dictionary<string, string>();
+        Assert.Equal("tt7941838", ExcludeList.Match(set, "tt7941838", none, "series"));
+        Assert.Equal("tt7941838", ExcludeList.Match(set, "tt7941838", none, "movie"));
+    }
+
+    [Fact]
+    public void IsExcluded_uses_the_titles_type()
+    {
+        var cfg = new Gelato.Config.PluginConfiguration { ExcludedIds = ["series:tt7941838"] };
+        Assert.Equal("series:tt7941838", GelatoManager.IsExcluded(cfg, new StremioMeta { Id = "tt7941838", Type = StremioMediaType.Series }));
+        Assert.Null(GelatoManager.IsExcluded(cfg, new StremioMeta { Id = "tt7941838", Type = StremioMediaType.Movie }));
+    }
+
+    [Fact]
+    public void Search_results_leave_out_excluded_titles_in_their_order()
+    {
+        var cfg = new Gelato.Config.PluginConfiguration { ExcludedIds = ["tt0000501 # empty copy", "series:tt0000504"] };
+        var metas = new List<StremioMeta>
+        {
+            new() { Id = "tt0000501", Type = StremioMediaType.Series, Name = "Drift (copy)" },
+            new() { Id = "kitsu:502", Type = StremioMediaType.Series, Name = "Drift" },
+            new() { Id = "tt0000504", Type = StremioMediaType.Series, Name = "Pass" },
+            new() { Id = "tt0000504", Type = StremioMediaType.Movie, Name = "Pass Film" },
+            new() { Id = "tt0000503", Type = StremioMediaType.Movie, Name = "Drift Film" },
+        };
+        Assert.Equal(new[] { "Drift", "Pass Film", "Drift Film" }, GelatoManager.WithoutExcluded(cfg, metas).Select(m => m.Name));
+        Assert.Equal(5, GelatoManager.WithoutExcluded(new Gelato.Config.PluginConfiguration(), metas).Count);
+    }
+
+    [Fact]
     public void AUserWithOwnSettingsKeepsTheExcludeList()
     {
         var server = new Gelato.Config.PluginConfiguration { ExcludedIds = ["kitsu:12"], FileSplitSeasons = false };

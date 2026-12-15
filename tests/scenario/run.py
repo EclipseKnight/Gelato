@@ -849,6 +849,28 @@ def sc_exclude(jf, addon, c):
     c.eq("films after the list is cleared", sorted(m["Name"] for m in jf.items("Movie")), ["No Streams Film", "Slow Film"])
 
 
+def sc_searchexclude(jf, addon, c):
+    """A title on the exclude list is left out of the search, where the add-on's search answer has
+    it; a "series:" entry leaves out the series only, not a film with the same IMDb id."""
+    set_config(jf, ExcludedIds=["tt0000501 # empty copy", "series:tt0000504 # the series, not the film"])
+    addon.stage = os.path.join(FIXTURES, "searchexclude")
+    import_all(jf)
+    c.eq("series", sorted(s["Name"] for s in jf.items("Series")), ["Drift"])
+    c.eq("films", sorted(m["Name"] for m in jf.items("Movie")), ["Drift Film", "Pass Film"])
+
+    def search(term):
+        q = urllib.parse.urlencode({"searchTerm": term, "Recursive": "true", "IncludeItemTypes": "Movie,Series",
+                                    "Limit": 20, "userId": jf.admin})
+        code, body = jf.get_status("/Items?" + q, jf.token)
+        c.eq(f"search {term}", code, 200)
+        return [i["Name"] for i in (body or {}).get("Items", [])]
+    # In the add-on's order (its film catalog first): the real show comes before a show the library
+    # doesn't have, which is still found (a temporary result); the excluded copy that came first is gone.
+    c.eq("search Drift", search("Drift"), ["Drift Film", "Drift", "Drift Again"])
+    c.eq("search Pass", search("Pass"), ["Pass Film"])
+    repeat_check(jf, c)
+
+
 def sc_unknownname(jf, addon, c):
     """An entry with no IMDb, TMDB or TVDB id named "Unknown" takes its Kitsu title and is locked, so no
     provider looks it up by that name; a real name stays as it is; without a Kitsu answer it keeps the
@@ -899,6 +921,7 @@ SCENARIOS = {
     "apikey": sc_apikey,
     "dupreport": sc_dupreport,
     "exclude": sc_exclude,
+    "searchexclude": sc_searchexclude,
     "unknownname": sc_unknownname,
 }
 

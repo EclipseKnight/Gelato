@@ -3,6 +3,8 @@ namespace Gelato.Services;
 /// <summary>
 /// Titles that must never be created: one id per entry (<c>tt1345529</c>, <c>kitsu:12</c>,
 /// <c>mal:61967</c>, <c>tmdb:123</c>, <c>tvdb:456</c>), optionally followed by <c># note</c>.
+/// An entry may start with a type (<c>series:tt1345529</c>, <c>movie:kitsu:12</c>) to leave out
+/// only that type: a series and a film can share an IMDb id. Without one it holds for both.
 /// Filled in by hand only. A deleted title is not added: deleting a title to have it re-added is a
 /// normal way to refresh it.
 /// </summary>
@@ -58,11 +60,16 @@ public static class ExcludeList
         }
     }
 
-    /// <summary>The list entry this title matches, or null.</summary>
+    /// <summary>
+    /// The list entry this title matches, or null. <paramref name="type"/> is the Stremio type
+    /// (<c>movie</c>, <c>series</c>); entries for another type don't match, and without one only
+    /// entries without a type do.
+    /// </summary>
     public static string? Match(
         HashSet<string> excluded,
         string? stremioId,
-        IReadOnlyDictionary<string, string> providerIds
+        IReadOnlyDictionary<string, string> providerIds,
+        string? type = null
     )
     {
         if (excluded.Count == 0)
@@ -70,6 +77,8 @@ public static class ExcludeList
         foreach (var key in Keys(stremioId, providerIds))
         {
             if (excluded.TryGetValue(key, out var entry))
+                return entry;
+            if (!string.IsNullOrEmpty(type) && excluded.TryGetValue($"{type}:{key}", out entry))
                 return entry;
         }
         return null;

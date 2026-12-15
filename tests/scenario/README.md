@@ -32,6 +32,7 @@ data folder). The run refuses to start if the port is in use.
 | `imdbclaim` | An OVA with the IMDb id of a show known by that id only becomes its own show and doesn't take the show; the show's season 1 entry later does |
 | `imdbshared` | The IMDb-only show and the OVA sharing its IMDb id keep their own episodes through an IMDb-only import and a tree sync |
 | `reattach` | A deleted film comes back while it already holds a newer row for the same keys (set up in the stopped server's database): the newer row stays, nothing is left parked, no warning |
+| `searchexclude` | A title on the exclude list is left out of Jellyfin's search where the add-on's search answer has it, ahead of the show the list keeps; a show the library doesn't have is still found; a `series:` entry leaves out the series and not the film that shares its IMDb id, in search and in the import |
 | `unknownname` | A show and a film with only a MAL id named "Unknown" take their Kitsu title and are locked (no provider looks them up by that name), keeping the catalogue's poster and episodes; a show with a real name is unchanged and Kitsu isn't asked; a show Kitsu has no answer for keeps "Unknown" and is still locked |
 
 No scenario is expected to fail, so `KNOWN` in `run.py` is empty: a failing scenario is printed
