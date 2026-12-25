@@ -1039,6 +1039,63 @@ def sc_placeholderprobe(jf, addon, c):
     repeat_check(jf, c)
 
 
+def sc_purgeplaying(jf, addon, c):
+    """The stream purge keeps every version of a film a session is playing (paused counts), and removes them once it stopped."""
+    addon.stage = os.path.join(FIXTURES, "purgeplaying")
+    import_all(jf)
+    films = {m["Name"]: m["Id"] for m in jf.items("Movie")}
+    c.eq("films imported", sorted(films), ["Idle Film", "Played Film"])
+    if len(films) != 2:
+        return
+
+    def versions(film):
+        """Play syncs the streams; the details list them. The first one is listed with the film's own id."""
+        jf.call("POST", f"/Items/{films[film]}/PlaybackInfo?userId={jf.admin}", {})
+        item = jf.call("GET", f"/Items/{films[film]}?userId={jf.admin}")
+        return {ms.get("Name"): ms["Id"] for ms in item.get("MediaSources") or []}
+
+    def left(rows):
+        """The versions still in the library, of those with an id of their own: asking for one by it looks up no streams."""
+        return [n for n in ("Stream B", "Stream C")
+                if jf.get_status(f"/Items/{rows[n]}?userId={jf.admin}", jf.token)[0] == 200]
+
+    def report(what, version, **extra):
+        jf.call("POST", f"/Sessions/Playing{what}", {
+            "ItemId": films["Played Film"], "MediaSourceId": played[version], "PlayMethod": "DirectPlay",
+            "CanSeek": True, "PositionTicks": 600_000_000, **extra})
+
+    def purge():
+        c.eq("purge task", jf.task("PurgeGelatoStreamsTask"), "Completed")
+
+    names, own = ["Stream A", "Stream B", "Stream C"], ["Stream B", "Stream C"]
+    played, idle = versions("Played Film"), versions("Idle Film")
+    c.eq("versions before the purge", (sorted(played), sorted(idle)), (names, names))
+    if c.failures:
+        return
+    c.eq("each version found by its id", (left(played), left(idle)), (own, own))
+    c.eq("the first version has the film's id", played["Stream A"], films["Played Film"])
+
+    # The first version plays: the session names the film only.
+    report("", "Stream A")
+    report("/Progress", "Stream A", IsPaused=True)
+    purge()
+    c.eq("the paused film keeps its versions", left(played), own)
+    c.eq("the other film's versions are gone", left(idle), [])
+
+    # Switching to a version that wasn't played before the purge.
+    info = jf.call("POST", f"/Items/{films['Played Film']}/PlaybackInfo?userId={jf.admin}",
+                   {"MediaSourceId": played["Stream B"]})
+    c.eq("another version can be picked", [ms["Id"] for ms in info.get("MediaSources") or []], [played["Stream B"]])
+    report("/Progress", "Stream B")
+    purge()
+    c.eq("the film keeps its versions after the switch", left(played), own)
+
+    report("/Stopped", "Stream B")
+    purge()
+    c.eq("the versions go once playback stopped", left(played), [])
+    repeat_check(jf, c)
+
+
 SCENARIOS = {
     "initiald": sc_initiald,
     "sharedtmdb": sc_sharedtmdb,
@@ -1068,6 +1125,7 @@ SCENARIOS = {
     "searchexclude": sc_searchexclude,
     "unknownname": sc_unknownname,
     "placeholderprobe": sc_placeholderprobe,
+    "purgeplaying": sc_purgeplaying,
 }
 
 
