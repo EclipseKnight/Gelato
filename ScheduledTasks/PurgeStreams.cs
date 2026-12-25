@@ -2,6 +2,7 @@ using Jellyfin.Data.Enums;
 using MediaBrowser.Controller.Entities;
 using MediaBrowser.Controller.Library;
 using MediaBrowser.Controller.Persistence;
+using MediaBrowser.Controller.Session;
 using MediaBrowser.Model.Tasks;
 using Microsoft.Extensions.Logging;
 
@@ -10,13 +11,14 @@ namespace Gelato.ScheduledTasks;
 public sealed class PurgeGelatoStreamsTask(
     ILibraryManager libraryManager,
     IItemPersistenceService persistence,
+    ISessionManager sessionManager,
     ILogger<PurgeGelatoStreamsTask> log,
     GelatoManager manager
 ) : IScheduledTask
 {
     public string Name => "Purge streams";
     public string Key => "PurgeGelatoStreamsTask";
-    public string Description => "Removes all stremio streams";
+    public string Description => "Removes all stremio streams, except those of titles being played";
     public string Category => "Gelato Maintenance";
 
     public IEnumerable<TaskTriggerInfo> GetDefaultTriggers()
@@ -56,6 +58,7 @@ public sealed class PurgeGelatoStreamsTask(
         var total = streams.Length;
         var done = 0;
         var failed = 0;
+        var kept = 0;
         log.LogInformation("purging {Count} stream(s)", total);
 
         // Per movie/episode, as its only writer: a sync of the same item running at the same time
@@ -70,6 +73,19 @@ public sealed class PurgeGelatoStreamsTask(
                     group.Key,
                     ct =>
                     {
+                        // Asked per title, right before it is purged: a purge can take a while.
+                        if (IsPlaying(group.Key, rows))
+                        {
+                            log.LogDebug(
+                                "Keeping {Count} stream(s) of {ItemId}: it is being played",
+                                rows.Length,
+                                group.Key
+                            );
+                            kept += rows.Length;
+                            done += rows.Length;
+                            return Task.CompletedTask;
+                        }
+
                         // Unlink them first: deleting a linked version makes Jellyfin save its
                         // movie once per row.
                         if (
@@ -138,10 +154,30 @@ public sealed class PurgeGelatoStreamsTask(
         manager.ClearCache();
 
         log.LogInformation(
-            "stream purge completed: {Deleted} of {Total} stream(s) deleted, {Failed} failed",
-            done - failed,
+            "stream purge completed: {Deleted} of {Total} stream(s) deleted, {Failed} failed, {Kept} kept (being played)",
+            done - failed - kept,
             total,
-            failed
+            failed,
+            kept
+        );
+    }
+
+    /// <summary>
+    /// Whether a session plays the movie/episode or one of its stream rows, paused included. All
+    /// its rows are kept then, not only the one played: the player can switch to the others, and
+    /// one that plays the first stream reports the movie's id, which doesn't say which row it is.
+    /// An error while reading the sessions is not caught: it ends the purge instead of deleting
+    /// what may be playing.
+    /// </summary>
+    private bool IsPlaying(Guid itemId, IEnumerable<Video> rows)
+    {
+        var ids = rows.Select(v => v.Id).Append(itemId).ToHashSet();
+        return sessionManager.Sessions.Any(s =>
+            (s.NowPlayingItem is { } item && ids.Contains(item.Id))
+            || (
+                Guid.TryParse(s.PlayState?.MediaSourceId, out var sourceId)
+                && ids.Contains(sourceId)
+            )
         );
     }
 }
