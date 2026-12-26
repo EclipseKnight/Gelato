@@ -222,6 +222,8 @@ public sealed class SyncKeepsPlayingTests : IDisposable
         _library[copy.Id] = copy;
         _sessions = () => [Session(copy.Id, userId: Player)];
         await Lookup(Player, "A");
+        // Both rows: which of the two is the double depends on the order the database gives.
+        Assert.Equal(["A", "A"], Rows());
         Assert.Contains(copy.Id, _library.Keys);
         Assert.Contains(_film.LinkedAlternateVersions, l => l.ItemId == copy.Id);
 

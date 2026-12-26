@@ -1546,7 +1546,7 @@ public sealed class GelatoManager(
         // Rows this sync did not touch (other users' rows synced before they were linked, or ones
         // whose movie is gone) would otherwise be linked without one.
         // The ones no longer listed come before a listed one with the same index: the first version
-        // is played by the movie's id, and must stay the one being played.
+        // is played by the movie's id, so a kept one that is being played stays first.
         var kept = existingByGuid
             .Values.Concat(duplicates)
             .Except(toDelete)
