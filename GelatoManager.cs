@@ -90,7 +90,8 @@ public sealed class GelatoManager(
 
     /// <summary>
     /// Makes the next visit of the movie/episode sync its streams again, for every user: after
-    /// Jellyfin's split versions cleared the rows' owner and the links, or a merge changed them.
+    /// Jellyfin's split versions cleared the rows' owner and the links, a merge changed them, or
+    /// the stream purge deleted the rows.
     /// </summary>
     public void ResetStreamSync(Guid itemId) => _streamSyncs.Reset(itemId);
 
@@ -1130,22 +1131,26 @@ public sealed class GelatoManager(
     ) => _itemWrites.RunQueuedAsync(itemId, action, ct);
 
     /// <summary>
-    /// Whether a session plays the movie/episode or one of its stream rows, paused included; with
-    /// <paramref name="userId"/>, a session of that user. It doesn't say which row: a player on
-    /// the first stream reports the movie's id. Nothing that is played may be deleted, so an error
-    /// while reading the sessions is the caller's: it must not delete then.
+    /// Whether a session plays the movie/episode or one of its stream rows, paused included. It
+    /// doesn't say which row: a player on the first stream reports the movie's id. Nothing that is
+    /// played may be deleted, so an error while reading the sessions is the caller's: it must not
+    /// delete then.
     /// </summary>
-    public bool IsPlaying(Guid itemId, IEnumerable<Video>? rows = null, Guid? userId = null)
+    public bool IsPlaying(Guid itemId, IEnumerable<Video>? rows = null) =>
+        SessionsPlaying(itemId, rows).Any();
+
+    /// <summary>The sessions <see cref="IsPlaying"/> is about.</summary>
+    private IEnumerable<SessionInfo> SessionsPlaying(Guid itemId, IEnumerable<Video>? rows)
     {
         var ids = (rows ?? []).Select(v => v.Id).Append(itemId).ToHashSet();
-        return sessionManager
-            .Value.Sessions.Where(s => userId is not { } user || s.ContainsUser(user))
-            .SelectMany(PlayedIds)
-            // A caller may not know the rows: a row played counts for its movie/episode.
-            .Any(id =>
-                ids.Contains(id)
-                || (libraryManager.GetItemById(id) as Video)?.PrimaryVersionId == itemId
-            );
+        return sessionManager.Value.Sessions.Where(s =>
+            PlayedIds(s)
+                // A caller may not know the rows: a row played counts for its movie/episode.
+                .Any(id =>
+                    ids.Contains(id)
+                    || (libraryManager.GetItemById(id) as Video)?.PrimaryVersionId == itemId
+                )
+        );
 
         static IEnumerable<Guid> PlayedIds(SessionInfo session)
         {
@@ -1344,13 +1349,25 @@ public sealed class GelatoManager(
                 // Guard against bad historical data; don't fail sync on collisions.
                 duplicates.Add(existingItem);
                 _log.LogWarning(
-                    "Duplicate stream guid found during sync: {Guid}. Keeping first item id={FirstId}, deleting item id={SecondId}",
+                    "Duplicate stream guid found during sync: {Guid}, items id={FirstId} and id={SecondId}",
                     existingGuid.Value,
                     existingByGuid[existingGuid.Value].Id,
                     existingItem.Id
                 );
             }
         }
+
+        // The places the rows have so far, for a title that is being played (see below).
+        var places = existingStreamItems
+            .Where(v => v.GelatoData<int?>("index") is not null)
+            .ToDictionary(
+                v => v.Id,
+                v =>
+                    (
+                        Index: v.GelatoData<int>("index"),
+                        IsUsers: v.GelatoData<List<Guid>>("userIds")?.Contains(userId) ?? false
+                    )
+            );
 
         var upsertedStreams = new List<Video>();
         var now = DateTime.UtcNow;
@@ -1496,14 +1513,16 @@ public sealed class GelatoManager(
             )
             .ToList();
 
-        // Asked right before the rows go. A viewer waits for this lookup, so sessions that can't be
-        // read don't fail it: the title counts as played by this user, which keeps every row.
+        // Asked once, after the slow lookups and right before the rows go, so a title that started
+        // playing meanwhile counts. A viewer waits for this lookup, so sessions that can't be read
+        // don't fail it: the title counts as played by this user, which keeps every row.
         var playing = true;
         var playedByUser = true;
         try
         {
-            playing = IsPlaying(video.Id, existingStreamItems);
-            playedByUser = playing && IsPlaying(video.Id, existingStreamItems, userId);
+            var sessions = SessionsPlaying(video.Id, existingStreamItems).ToList();
+            playing = sessions.Count > 0;
+            playedByUser = sessions.Any(s => s.ContainsUser(userId));
         }
         catch (Exception ex)
         {
@@ -1541,16 +1560,37 @@ public sealed class GelatoManager(
             .ToList();
         var toSave = stale.Except(toDelete).ToList();
 
+        // The first version is played by the movie's id, which a new order would give to another
+        // one. So while the title plays, the listed rows go back to the places they had, and new
+        // ones go last. Users share the rows: one that is new to the user who plays goes last too,
+        // it could come first otherwise. The next lookup after playback applies the new order.
+        if (playing && places.Count > 0)
+        {
+            var last = places.Values.Max(p => p.Index);
+            foreach (var row in upsertedStreams.Distinct())
+            {
+                var hadPlace = places.TryGetValue(row.Id, out var place);
+                row.SetGelatoData(
+                    "index",
+                    hadPlace && (place.IsUsers || !playedByUser)
+                        ? place.Index
+                        : last + row.GelatoData<int>("index")
+                );
+                toSave.Add(row);
+            }
+        }
+
         // Every kept row becomes a version of this movie/episode below, so it needs the owner set:
         // the version's page, images, watch state and collections are all resolved through it.
         // Rows this sync did not touch (other users' rows synced before they were linked, or ones
         // whose movie is gone) would otherwise be linked without one.
-        // The ones no longer listed come before a listed one with the same index: the first version
-        // is played by the movie's id, so a kept one that is being played stays first.
+        // Rows with the same index stay in the order they are linked in, new ones after them: the
+        // first version is played by the movie's id, so one that is being played stays first.
+        var linkedIds = libraryManager.GetLinkedAlternateVersions(video).Select(v => v.Id).ToList();
         var kept = existingByGuid
             .Values.Concat(duplicates)
             .Except(toDelete)
-            .OrderBy(upsertedStreams.Contains)
+            .OrderBy(r => linkedIds.IndexOf(r.Id) is >= 0 and var at ? at : int.MaxValue)
             .ToList();
         foreach (var row in kept)
         {
@@ -1588,6 +1628,10 @@ public sealed class GelatoManager(
         // before they are deleted keeps Jellyfin from saving the movie once per deleted row.
         LinkVersions(video, kept, ct);
         AdoptWatchState(video, kept.Where(r => legacyRows.Contains(r.Id)).ToList());
+        foreach (var duplicate in toDelete.Intersect(duplicates))
+        {
+            _log.LogInformation("Deleting duplicate stream item id={Id}", duplicate.Id);
+        }
         DeleteStreamRows(video, toDelete, ct);
 
         upsertedStreams.Add(video);
@@ -3041,7 +3085,11 @@ public sealed class GelatoManager(
             );
     }
 
-    public void CleanVirtualTreeItem(Series series, CancellationToken ct)
+    /// <summary>
+    /// Removes the episodes and seasons Gelato added to a local series, except what is being
+    /// played. Returns false when the sessions couldn't be read: the episodes left then stay.
+    /// </summary>
+    public bool CleanVirtualTreeItem(Series series, CancellationToken ct)
     {
         var allEpisodes = libraryManager
             .GetItemList(
@@ -3069,7 +3117,7 @@ public sealed class GelatoManager(
             // the series page skip the series, and a series without added episodes is one whose
             // tree is waiting to be rebuilt, not one that has it.
             ClearTreeSyncedTag(series, ct);
-            return;
+            return true;
         }
 
         var virtualEpIds = virtualEpisodes.Select(e => e.Id).ToHashSet();
@@ -3084,29 +3132,45 @@ public sealed class GelatoManager(
             series.Name
         );
 
+        var sessionsRead = true;
         foreach (var ep in virtualEpisodes)
         {
             ct.ThrowIfCancellationRequested();
+
+            // Asked per episode, right before it goes. The next clean-up after playback takes it.
+            var playing = true;
             try
             {
-                // Asked per episode, right before it goes. The next clean-up after playback takes it.
-                if (IsPlaying(ep.Id))
-                {
-                    _log.LogDebug(
-                        "CleanVirtualTreeItem: keeping episode {Name} ({Id}), it is being played",
-                        ep.Name,
-                        ep.Id
-                    );
-                    seasonsWithRemainingEpisodes.Add(ep.SeasonId);
-                    continue;
-                }
+                playing = !sessionsRead || IsPlaying(ep.Id);
+            }
+            catch (Exception ex)
+            {
+                sessionsRead = false;
+                _log.LogWarning(
+                    ex,
+                    "CleanVirtualTreeItem: can't tell what is being played, keeping the episodes left in {SeriesName}",
+                    series.Name
+                );
+            }
 
+            if (playing)
+            {
+                _log.LogDebug(
+                    "CleanVirtualTreeItem: keeping episode {Name} ({Id}), it is or may be being played",
+                    ep.Name,
+                    ep.Id
+                );
+                seasonsWithRemainingEpisodes.Add(ep.SeasonId);
+                continue;
+            }
+
+            try
+            {
                 libraryManager.DeleteItem(ep, new DeleteOptions { DeleteFileLocation = false });
             }
             catch (Exception ex)
             {
-                // Still there, also when the sessions couldn't be read: deleting its season would
-                // take it along.
+                // Still there: deleting its season would take it along.
                 seasonsWithRemainingEpisodes.Add(ep.SeasonId);
                 _log.LogError(
                     ex,
@@ -3160,6 +3224,7 @@ public sealed class GelatoManager(
         }
 
         ClearTreeSyncedTag(series, ct);
+        return sessionsRead;
     }
 
     /// <summary>Takes the sync task's mark off a series, if it carries one.</summary>
@@ -3190,7 +3255,9 @@ public sealed class GelatoManager(
         foreach (var series in localSeries)
         {
             ct.ThrowIfCancellationRequested();
-            CleanVirtualTreeItem(series, ct);
+            // The other series would fail the same way: the next run takes them.
+            if (!CleanVirtualTreeItem(series, ct))
+                return;
         }
     }
 

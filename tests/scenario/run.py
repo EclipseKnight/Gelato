@@ -1101,6 +1101,15 @@ def sc_purgeplaying(jf, addon, c):
     c.eq("the paused film's versions after the purge", versions("Played Film"), played)
     c.eq("the purge didn't forget the paused film's lookup", lookups() - before, 0)
 
+    # The add-on lists the same versions in another order: the film's id stays with the one played.
+    shutil.copy(os.path.join(stage, "answers", "reordered.json"), os.path.join(stage, "stream", "movie", "tt0000971.json"))
+    forget_lookups()
+    before = lookups()
+    c.eq("a new order moves no version of the paused film", versions("Played Film"), played)
+    c.eq("another user's lookup doesn't either", (versions("Played Film", jf.viewer), versions("Played Film")), (played, played))
+    c.eq("both users' visits got the new order", lookups() - before, 2)
+    c.eq("a version picked by hand is found by its own id", pick("Stream B"), [played["Stream B"]])
+
     # The add-on now lists B and a new D. Another user opens the film, then the same user does on a
     # second device.
     shutil.copy(os.path.join(stage, "answers", "b-and-d.json"), os.path.join(stage, "stream", "movie", "tt0000971.json"))
@@ -1121,7 +1130,9 @@ def sc_purgeplaying(jf, addon, c):
 
     report("/Stopped", "Stream C")
     forget_lookups()
-    c.eq("the next lookup after playback leaves the listed versions", sorted(versions("Played Film")), ["Stream B", "Stream D"])
+    now = versions("Played Film")
+    c.eq("the next lookup after playback leaves the listed versions", sorted(now), ["Stream B", "Stream D"])
+    c.eq("the first one listed now has the film's id", now.get("Stream B"), films["Played Film"])
     c.eq("the version no longer listed is gone", left(played), ["Stream B"])
     purge()
     c.eq("the versions go once playback stopped", left(played), [])

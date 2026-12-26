@@ -138,4 +138,7 @@ changelog: >
   user plays a title, a lookup of theirs keeps the versions the add-on no longer lists; another
   user's lookup drops them from that user's list only. The tree sync keeps an added episode that is
   being played, and its season. What was kept goes at the next lookup or tree sync after playback
-  has ended. If the sessions can't be read, nothing is removed.
+  has ended. If the sessions can't be read, nothing is removed. While a title is played, its
+  versions also keep their order, and new ones go last: the first version is played by the movie's
+  own id, which a new order would give to another version. The order the add-on lists applies at
+  the next lookup after playback.
