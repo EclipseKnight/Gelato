@@ -1,0 +1,14 @@
+{
+ "streams": [
+  {
+   "name": "Stream B",
+   "title": "B 1080p",
+   "url": "http://127.0.0.1:9/tt0000971/b.mkv"
+  },
+  {
+   "name": "Stream D",
+   "title": "D 1080p",
+   "url": "http://127.0.0.1:9/tt0000971/d.mkv"
+  }
+ ]
+}

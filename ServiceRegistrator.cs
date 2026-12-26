@@ -18,6 +18,7 @@ using MediaBrowser.Controller.Persistence;
 using MediaBrowser.Controller.Playlists;
 using MediaBrowser.Controller.Plugins;
 using MediaBrowser.Controller.Providers;
+using MediaBrowser.Controller.Session;
 using MediaBrowser.Controller.Subtitles;
 using MediaBrowser.Controller.Trickplay;
 using MediaBrowser.Model.Providers;
@@ -136,6 +137,9 @@ public class ServiceRegistrator : IPluginServiceRegistrator
             sp.GetRequiredService<IProviderManager>));
         services.AddSingleton(sp => new Lazy<ISubtitleManager>(
             sp.GetRequiredService<ISubtitleManager>
+        ));
+        services.AddSingleton(sp => new Lazy<ISessionManager>(
+            sp.GetRequiredService<ISessionManager>
         ));
 
         services.PostConfigure<Microsoft.AspNetCore.Mvc.MvcOptions>(o =>

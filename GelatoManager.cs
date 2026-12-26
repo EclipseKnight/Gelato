@@ -15,6 +15,7 @@ using MediaBrowser.Controller.Entities.TV;
 using MediaBrowser.Controller.Library;
 using MediaBrowser.Controller.Persistence;
 using MediaBrowser.Controller.Providers;
+using MediaBrowser.Controller.Session;
 using MediaBrowser.Model.Entities;
 using MediaBrowser.Model.IO;
 using Microsoft.Extensions.Caching.Memory;
@@ -37,7 +38,8 @@ public sealed class GelatoManager(
     RemuxDbService remuxDb,
     ItemIdLookup idLookup,
     WatchStateMerge watchStateMerge,
-    KitsuTitles kitsuTitles
+    KitsuTitles kitsuTitles,
+    Lazy<ISessionManager> sessionManager
 )
 {
     public const string StreamTag = "gelato-stream";
@@ -1128,6 +1130,36 @@ public sealed class GelatoManager(
     ) => _itemWrites.RunQueuedAsync(itemId, action, ct);
 
     /// <summary>
+    /// Whether a session plays the movie/episode or one of its stream rows, paused included; with
+    /// <paramref name="userId"/>, a session of that user. It doesn't say which row: a player on
+    /// the first stream reports the movie's id. Nothing that is played may be deleted, so an error
+    /// while reading the sessions is the caller's: it must not delete then.
+    /// </summary>
+    public bool IsPlaying(Guid itemId, IEnumerable<Video>? rows = null, Guid? userId = null)
+    {
+        var ids = (rows ?? []).Select(v => v.Id).Append(itemId).ToHashSet();
+        return sessionManager
+            .Value.Sessions.Where(s => userId is not { } user || s.ContainsUser(user))
+            .SelectMany(PlayedIds)
+            // A caller may not know the rows: a row played counts for its movie/episode.
+            .Any(id =>
+                ids.Contains(id)
+                || (libraryManager.GetItemById(id) as Video)?.PrimaryVersionId == itemId
+            );
+
+        static IEnumerable<Guid> PlayedIds(SessionInfo session)
+        {
+            if (session.NowPlayingItem is { } item && item.Id != Guid.Empty)
+                yield return item.Id;
+            if (
+                Guid.TryParse(session.PlayState?.MediaSourceId, out var sourceId)
+                && sourceId != Guid.Empty
+            )
+                yield return sourceId;
+        }
+    }
+
+    /// <summary>
     /// Load streams and inserts them into the database keeping original
     /// sorting. We make sure to keep a one stable version based on primaryversionid
     /// </summary>
@@ -1463,8 +1495,38 @@ public sealed class GelatoManager(
                 && (m.GelatoData<List<Guid>>("userIds")?.Contains(userId) ?? false)
             )
             .ToList();
-        // A failed lookup's answer can lack streams that still exist: their versions stay.
-        var stale = StreamSyncPolicy.RemovesUnlistedVersions(lookupFailed) ? unlisted : [];
+
+        // Asked right before the rows go. A viewer waits for this lookup, so sessions that can't be
+        // read don't fail it: the title counts as played by this user, which keeps every row.
+        var playing = true;
+        var playedByUser = true;
+        try
+        {
+            playing = IsPlaying(video.Id, existingStreamItems);
+            playedByUser = playing && IsPlaying(video.Id, existingStreamItems, userId);
+        }
+        catch (Exception ex)
+        {
+            _log.LogWarning(
+                ex,
+                "Can't tell whether {Id} is being played, keeping its streams",
+                video.Id
+            );
+        }
+
+        // A failed lookup's answer can lack streams that still exist: their versions stay. So do
+        // all versions of a user who plays the title: a player on the first one names only the
+        // movie/episode, and it can switch to the others. While someone else plays it, this user
+        // still loses the ones no longer listed, except a row nobody else has: that would delete
+        // it. What is kept goes at the next lookup after playback.
+        var stale =
+            StreamSyncPolicy.RemovesUnlistedVersions(lookupFailed) && !playedByUser
+                ? unlisted
+                    .Where(m =>
+                        !playing || m.GelatoData<List<Guid>>("userIds") is { Count: > 1 }
+                    )
+                    .ToList()
+                : [];
 
         foreach (var _item in stale)
         {
@@ -1475,7 +1537,7 @@ public sealed class GelatoManager(
 
         var toDelete = stale
             .Where(item => item.GelatoData<List<Guid>>("userIds") is { Count: 0 })
-            .Concat(duplicates)
+            .Concat(playing ? [] : duplicates)
             .ToList();
         var toSave = stale.Except(toDelete).ToList();
 
@@ -1483,7 +1545,13 @@ public sealed class GelatoManager(
         // the version's page, images, watch state and collections are all resolved through it.
         // Rows this sync did not touch (other users' rows synced before they were linked, or ones
         // whose movie is gone) would otherwise be linked without one.
-        var kept = existingByGuid.Values.Except(toDelete).ToList();
+        // The ones no longer listed come before a listed one with the same index: the first version
+        // is played by the movie's id, so a kept one that is being played stays first.
+        var kept = existingByGuid
+            .Values.Concat(duplicates)
+            .Except(toDelete)
+            .OrderBy(upsertedStreams.Contains)
+            .ToList();
         foreach (var row in kept)
         {
             if (upsertedStreams.Contains(row))
@@ -1527,14 +1595,15 @@ public sealed class GelatoManager(
         stopwatch.Stop();
 
         _log.LogInformation(
-            "SyncStreams finished GelatoId={GelatoId} userId={UserId} duration={Duration}s streams={Count} remuxdb={RemuxDb} lookupFailed={LookupFailed} unlistedKept={UnlistedKept}",
+            "SyncStreams finished GelatoId={GelatoId} userId={UserId} duration={Duration}s streams={Count} remuxdb={RemuxDb} lookupFailed={LookupFailed} unlistedKept={UnlistedKept} playing={Playing}",
             uri.ExternalId,
             userId,
             Math.Round(stopwatch.Elapsed.TotalSeconds, 1).ToString(CultureInfo.InvariantCulture),
             acceptable.Count,
             mediaInfo.Count,
             lookupFailed,
-            unlisted.Count - stale.Count
+            unlisted.Count - stale.Count,
+            playing
         );
 
         return new StreamSyncResult(acceptable.Count, lookupFailed);
@@ -3020,10 +3089,25 @@ public sealed class GelatoManager(
             ct.ThrowIfCancellationRequested();
             try
             {
+                // Asked per episode, right before it goes. The next clean-up after playback takes it.
+                if (IsPlaying(ep.Id))
+                {
+                    _log.LogDebug(
+                        "CleanVirtualTreeItem: keeping episode {Name} ({Id}), it is being played",
+                        ep.Name,
+                        ep.Id
+                    );
+                    seasonsWithRemainingEpisodes.Add(ep.SeasonId);
+                    continue;
+                }
+
                 libraryManager.DeleteItem(ep, new DeleteOptions { DeleteFileLocation = false });
             }
             catch (Exception ex)
             {
+                // Still there, also when the sessions couldn't be read: deleting its season would
+                // take it along.
+                seasonsWithRemainingEpisodes.Add(ep.SeasonId);
                 _log.LogError(
                     ex,
                     "CleanVirtualTreeItem: failed to delete episode {Name} ({Id})",
