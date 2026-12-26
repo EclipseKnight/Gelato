@@ -11,6 +11,7 @@ using MediaBrowser.Model.Entities;
 using MediaBrowser.Model.Serialization;
 using Microsoft.AspNetCore.Http;
 using Microsoft.Extensions.Caching.Memory;
+using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Logging.Abstractions;
 using Xunit;
 
@@ -35,7 +36,8 @@ public static class TestManager
         ILibraryManager library,
         Func<IEnumerable<SessionInfo>> sessions,
         IItemRepository? repository = null,
-        string addonUrl = ""
+        string addonUrl = "",
+        ILoggerFactory? logs = null
     )
     {
         // The movie folder is found in the cache, so no folder is made on disk.
@@ -44,7 +46,7 @@ public static class TestManager
 
         var paths = Fake.Of<IApplicationPaths>((_, _) => AppContext.BaseDirectory);
         var manager = new GelatoManager(
-            NullLoggerFactory.Instance,
+            logs ?? NullLoggerFactory.Instance,
             null!,
             new GelatoItemRepository(repository!, new HttpContextAccessor()),
             Fake.Of<IItemPersistenceService>((_, _) => null),
@@ -109,4 +111,37 @@ public static class TestManager
         session.PlayState.IsPaused = paused;
         return session;
     }
+}
+
+/// <summary>Keeps what is logged, for tests that check it.</summary>
+public sealed class LogList : ILoggerFactory, ILogger
+{
+    private readonly List<(LogLevel Level, string Text)> _entries = [];
+
+    /// <summary>The entries of this level and above.</summary>
+    public string[] From(LogLevel level) =>
+        [.. _entries.Where(e => e.Level >= level).Select(e => e.Text)];
+
+    public ILogger CreateLogger(string categoryName) => this;
+
+    public void AddProvider(ILoggerProvider provider) { }
+
+    public IDisposable? BeginScope<TState>(TState state)
+        where TState : notnull => null;
+
+    public bool IsEnabled(LogLevel logLevel) => true;
+
+    public void Log<TState>(
+        LogLevel logLevel,
+        EventId eventId,
+        TState state,
+        Exception? exception,
+        Func<TState, Exception?, string> formatter
+    )
+    {
+        lock (_entries)
+            _entries.Add((logLevel, formatter(state, exception)));
+    }
+
+    public void Dispose() { }
 }

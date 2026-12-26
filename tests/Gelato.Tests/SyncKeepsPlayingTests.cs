@@ -8,6 +8,7 @@ using MediaBrowser.Controller.Persistence;
 using MediaBrowser.Controller.Session;
 using MediaBrowser.Model.Configuration;
 using MediaBrowser.Model.MediaInfo;
+using Microsoft.Extensions.Logging;
 using Xunit;
 using static Gelato.Tests.Fakes.TestManager;
 
@@ -30,6 +31,7 @@ public sealed class SyncKeepsPlayingTests : IDisposable
     };
     private readonly Dictionary<Guid, BaseItem> _library = [];
     private readonly ILibraryManager _libraryManager;
+    private readonly LogList _logs = new();
     private Func<IEnumerable<SessionInfo>> _sessions = () => [];
 
     public SyncKeepsPlayingTests()
@@ -92,7 +94,8 @@ public sealed class SyncKeepsPlayingTests : IDisposable
                 (_, _) =>
                     _library.Values.OfType<Movie>().Where(m => m.IsStream()).Reverse().ToList()
             ),
-            _addon.BaseUrl
+            _addon.BaseUrl,
+            _logs
         );
 
     /// <summary>A lookup by the user, for which the add-on lists these streams.</summary>
@@ -152,7 +155,8 @@ public sealed class SyncKeepsPlayingTests : IDisposable
         await Lookup(Player, "B", "D");
 
         // The one played stays the first: the player's next request by the movie's id gets it.
-        Assert.Equal(["A", "B", "D", "C"], Versions(Player));
+        // The new one goes last.
+        Assert.Equal(["A", "B", "C", "D"], Versions(Player));
         Assert.All(["A", "C"], name => Assert.Equal(_film.Id, Row(name).PrimaryVersionId));
 
         _sessions = () => [];
@@ -179,6 +183,69 @@ public sealed class SyncKeepsPlayingTests : IDisposable
         await Lookup(Player, "B");
         Assert.Equal("http://example.invalid/B.mkv", Row("B").Path);
         Assert.Equal(["A", "B"], Rows());
+    }
+
+    [Theory]
+    [InlineData(null)]
+    [InlineData("B")]
+    public async Task A_new_order_waits_until_the_title_no_longer_plays(string? picked)
+    {
+        // By the movie's id, which is the first version, or by the id of a version picked by hand.
+        await Lookup(Player, "A", "B", "C");
+        var id = picked is null ? _film.Id : Row(picked).Id;
+        _sessions = () => [Session(id, id.ToString("N"), userId: Player)];
+        await Lookup(Player, "D", "C", "B", "A");
+        Assert.Equal(["A", "B", "C", "D"], Versions(Player));
+        await Lookup(Player, "E", "D", "C", "B", "A");
+        Assert.Equal(["A", "B", "C", "D", "E"], Versions(Player));
+
+        _sessions = () => [];
+        await Lookup(Player, "E", "D", "C", "B", "A");
+        Assert.Equal(["E", "D", "C", "B", "A"], Versions(Player));
+    }
+
+    [Fact]
+    public async Task A_title_that_starts_playing_during_the_lookup_keeps_its_versions_in_place()
+    {
+        await Lookup(Player, "A", "B", "C");
+        var asked = _addon.Requests.Count;
+        _sessions = () => _addon.Requests.Count > asked ? [Session(_film.Id, userId: Player)] : [];
+        await Lookup(Player, "B", "A");
+        Assert.Equal(["A", "B", "C"], Versions(Player));
+    }
+
+    [Fact]
+    public async Task Another_viewers_lookup_does_not_reorder_the_versions_of_the_player()
+    {
+        await Lookup(Player, "A", "B");
+        _sessions = () => [Session(_film.Id, userId: Player)];
+        await Lookup(Viewer, "D", "B", "A");
+        Assert.Equal(["A", "B"], Versions(Player));
+        Assert.Equal(["A", "B", "D"], Versions(Viewer));
+    }
+
+    [Fact]
+    public async Task A_version_only_another_viewer_had_comes_after_the_players_own()
+    {
+        await Lookup(Viewer, "X", "A");
+        await Lookup(Player, "A", "B");
+        _sessions = () => [Session(_film.Id, userId: Player)];
+        await Lookup(Player, "X", "A", "B");
+        Assert.Equal(["A", "B", "X"], Versions(Player));
+    }
+
+    [Fact]
+    public async Task Versions_that_share_a_place_stay_in_order_while_the_title_plays()
+    {
+        // The other viewer's answer gives B the place A still has.
+        await Lookup(Player, "A", "B");
+        await Lookup(Viewer, "B");
+        var before = Versions(Player);
+        _sessions = () => [Session(_film.Id, userId: Player)];
+        await Lookup(Player, "A", "B");
+        Assert.Equal(before, Versions(Player));
+        await Lookup(Player, "B", "A");
+        Assert.Equal(before, Versions(Player));
     }
 
     [Fact]
@@ -226,10 +293,12 @@ public sealed class SyncKeepsPlayingTests : IDisposable
         Assert.Equal(["A", "A"], Rows());
         Assert.Contains(copy.Id, _library.Keys);
         Assert.Contains(_film.LinkedAlternateVersions, l => l.ItemId == copy.Id);
+        Assert.DoesNotContain(_logs.From(LogLevel.Information), l => l.Contains("eleting"));
 
         _sessions = () => [];
         await Lookup(Player, "A");
         Assert.Equal(["A"], Rows());
+        Assert.Single(_logs.From(LogLevel.Information), l => l.Contains("eleting"));
     }
 
     [Fact]
@@ -315,5 +384,33 @@ public sealed class SyncKeepsPlayingTests : IDisposable
         CleanTree();
         Assert.Equal(_episodes, Left(_episodes));
         Assert.Equal(_seasons, Left(_seasons));
+        Assert.Single(_logs.From(LogLevel.Warning));
+    }
+
+    [Fact]
+    public async Task A_tree_sync_that_cannot_read_the_sessions_warns_once_for_all_series()
+    {
+        AddTree();
+        foreach (var name in new[] { "Local Show", "Other Show" })
+        {
+            var series = new Series { Id = Guid.NewGuid(), Name = name };
+            _library[series.Id] = series;
+        }
+        _sessions = () => throw new InvalidOperationException("no sessions");
+        await Manager().SyncSeriesTrees(Guid.Empty, CancellationToken.None);
+        Assert.Equal(_episodes, Left(_episodes));
+        Assert.Single(_logs.From(LogLevel.Warning), l => l.Contains("CleanVirtualTreeItem"));
+    }
+
+    [Fact]
+    public void Sessions_that_fail_halfway_the_tree_clean_up_keep_only_the_episodes_not_asked_yet()
+    {
+        AddTree();
+        var reads = 0;
+        _sessions = () => ++reads <= 2 ? [] : throw new InvalidOperationException("no sessions");
+        CleanTree();
+        Assert.Equal(_episodes[2..], Left(_episodes));
+        Assert.Equal([_seasons[1]], Left(_seasons));
+        Assert.Single(_logs.From(LogLevel.Warning));
     }
 }
