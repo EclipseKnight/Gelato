@@ -2,7 +2,6 @@ using Jellyfin.Data.Enums;
 using MediaBrowser.Controller.Entities;
 using MediaBrowser.Controller.Library;
 using MediaBrowser.Controller.Persistence;
-using MediaBrowser.Controller.Session;
 using MediaBrowser.Model.Tasks;
 using Microsoft.Extensions.Logging;
 
@@ -11,7 +10,6 @@ namespace Gelato.ScheduledTasks;
 public sealed class PurgeGelatoStreamsTask(
     ILibraryManager libraryManager,
     IItemPersistenceService persistence,
-    ISessionManager sessionManager,
     ILogger<PurgeGelatoStreamsTask> log,
     GelatoManager manager
 ) : IScheduledTask
@@ -74,7 +72,9 @@ public sealed class PurgeGelatoStreamsTask(
                     ct =>
                     {
                         // Asked per title, right before it is purged: a purge can take a while.
-                        if (IsPlaying(group.Key, rows))
+                        // All its rows are kept, not only the one played: the player can switch to
+                        // the others. An error while reading the sessions ends the purge.
+                        if (manager.IsPlaying(group.Key, rows))
                         {
                             log.LogDebug(
                                 "Keeping {Count} stream(s) of {ItemId}: it is being played",
@@ -86,61 +86,70 @@ public sealed class PurgeGelatoStreamsTask(
                             return Task.CompletedTask;
                         }
 
-                        // Unlink them first: deleting a linked version makes Jellyfin save its
-                        // movie once per row.
-                        if (
-                            rows[0].PrimaryVersionId.HasValue
-                            && libraryManager.GetItemById(group.Key) is Video primary
-                        )
+                        try
                         {
-                            // Playlist and collection entries that name a row move to the movie.
-                            manager.RerouteLinks(rows, primary.Id);
-
-                            var ids = rows.Select(v => v.Id).ToHashSet();
-                            primary.LinkedAlternateVersions = primary
-                                .LinkedAlternateVersions.Where(l =>
-                                    l.ItemId is not { } id || !ids.Contains(id)
-                                )
-                                .ToArray();
-                            persistence.SaveItems([primary], ct);
-                        }
-
-                        foreach (var stream in rows)
-                        {
-                            stream.SetPrimaryVersionId(null);
-                        }
-
-                        // Their watch state is on the movie/episode (StreamUserDataSync). Deleted
-                        // items park their user data under their keys, which rows share with the
-                        // movie, so clear it first instead of leaving a stale copy that could be
-                        // handed to another item with the same keys.
-                        manager.ForgetWatchState(rows, ct);
-
-                        foreach (var item in rows)
-                        {
-                            ct.ThrowIfCancellationRequested();
-
-                            try
+                            // Unlink them first: deleting a linked version makes Jellyfin save its
+                            // movie once per row.
+                            if (
+                                rows[0].PrimaryVersionId.HasValue
+                                && libraryManager.GetItemById(group.Key) is Video primary
+                            )
                             {
-                                log.LogDebug(
-                                    "Purging stream {ItemId} {Path}",
-                                    item.Id,
-                                    Redact.Url(item.Path)
-                                );
-                                manager.DeleteStreamRow(
-                                    item,
-                                    new DeleteOptions { DeleteFileLocation = true },
-                                    true
-                                );
-                            }
-                            catch (Exception ex)
-                            {
-                                failed++;
-                                log.LogWarning(ex, "Failed to delete item {ItemId}", item.Id);
+                                // Playlist and collection entries that name a row move to the movie.
+                                manager.RerouteLinks(rows, primary.Id);
+
+                                var ids = rows.Select(v => v.Id).ToHashSet();
+                                primary.LinkedAlternateVersions = primary
+                                    .LinkedAlternateVersions.Where(l =>
+                                        l.ItemId is not { } id || !ids.Contains(id)
+                                    )
+                                    .ToArray();
+                                persistence.SaveItems([primary], ct);
                             }
 
-                            done++;
-                            progress?.Report(Math.Min(100.0, 100.0 * done / total));
+                            foreach (var stream in rows)
+                            {
+                                stream.SetPrimaryVersionId(null);
+                            }
+
+                            // Their watch state is on the movie/episode (StreamUserDataSync). Deleted
+                            // items park their user data under their keys, which rows share with the
+                            // movie, so clear it first instead of leaving a stale copy that could be
+                            // handed to another item with the same keys.
+                            manager.ForgetWatchState(rows, ct);
+
+                            foreach (var item in rows)
+                            {
+                                ct.ThrowIfCancellationRequested();
+
+                                try
+                                {
+                                    log.LogDebug(
+                                        "Purging stream {ItemId} {Path}",
+                                        item.Id,
+                                        Redact.Url(item.Path)
+                                    );
+                                    manager.DeleteStreamRow(
+                                        item,
+                                        new DeleteOptions { DeleteFileLocation = true },
+                                        true
+                                    );
+                                }
+                                catch (Exception ex)
+                                {
+                                    failed++;
+                                    log.LogWarning(ex, "Failed to delete item {ItemId}", item.Id);
+                                }
+
+                                done++;
+                                progress?.Report(Math.Min(100.0, 100.0 * done / total));
+                            }
+                        }
+                        finally
+                        {
+                            // The next visit looks the streams up again, also when the purge fails
+                            // or is cancelled halfway. A title that is kept stays marked as synced.
+                            manager.ResetStreamSync(group.Key);
                         }
 
                         return Task.CompletedTask;
@@ -151,7 +160,6 @@ public sealed class PurgeGelatoStreamsTask(
         }
 
         progress?.Report(100.0);
-        manager.ClearCache();
 
         log.LogInformation(
             "stream purge completed: {Deleted} of {Total} stream(s) deleted, {Failed} failed, {Kept} kept (being played)",
@@ -159,25 +167,6 @@ public sealed class PurgeGelatoStreamsTask(
             total,
             failed,
             kept
-        );
-    }
-
-    /// <summary>
-    /// Whether a session plays the movie/episode or one of its stream rows, paused included. All
-    /// its rows are kept then, not only the one played: the player can switch to the others, and
-    /// one that plays the first stream reports the movie's id, which doesn't say which row it is.
-    /// An error while reading the sessions is not caught: it ends the purge instead of deleting
-    /// what may be playing.
-    /// </summary>
-    private bool IsPlaying(Guid itemId, IEnumerable<Video> rows)
-    {
-        var ids = rows.Select(v => v.Id).Append(itemId).ToHashSet();
-        return sessionManager.Sessions.Any(s =>
-            (s.NowPlayingItem is { } item && ids.Contains(item.Id))
-            || (
-                Guid.TryParse(s.PlayState?.MediaSourceId, out var sourceId)
-                && ids.Contains(sourceId)
-            )
         );
     }
 }

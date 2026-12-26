@@ -1,14 +1,16 @@
 using System.Reflection;
 using Gelato.ScheduledTasks;
+using Gelato.Services;
+using Gelato.Tests.Fakes;
 using MediaBrowser.Controller.Entities;
 using MediaBrowser.Controller.Entities.Movies;
+using MediaBrowser.Controller.Entities.TV;
 using MediaBrowser.Controller.Library;
 using MediaBrowser.Controller.Persistence;
 using MediaBrowser.Controller.Session;
-using MediaBrowser.Model.Dto;
-using Microsoft.Extensions.Caching.Memory;
 using Microsoft.Extensions.Logging.Abstractions;
 using Xunit;
+using static Gelato.Tests.Fakes.TestManager;
 
 namespace Gelato.Tests;
 
@@ -16,6 +18,7 @@ namespace Gelato.Tests;
 /// The stream purge keeps every version of a title that is being played: the one played, and the
 /// others the viewer can switch to.
 /// </summary>
+[Collection(PluginTests.Name)]
 public class PurgeStreamsTests
 {
     private readonly Movie _played = Film("tt1");
@@ -23,6 +26,9 @@ public class PurgeStreamsTests
     private readonly Movie[] _playedRows;
     private readonly Movie[] _otherRows;
     private readonly List<Guid> _deleted = [];
+    private readonly CancellationTokenSource _cancel = new();
+    private Action _onDelete = () => { };
+    private GelatoManager _manager = null!;
 
     public PurgeStreamsTests()
     {
@@ -52,72 +58,46 @@ public class PurgeStreamsTests
         return row;
     }
 
-    private static SessionInfo Session(
-        Guid? itemId,
-        string? mediaSourceId = null,
-        bool paused = false
-    )
-    {
-        var session = new SessionInfo(null!, NullLogger.Instance);
-        if (itemId is { } id)
-            session.NowPlayingItem = new BaseItemDto { Id = id };
-        session.PlayState.MediaSourceId = mediaSourceId;
-        session.PlayState.IsPaused = paused;
-        return session;
-    }
-
     private Task Purge(params SessionInfo[] sessions) => Purge(() => sessions);
 
-    private Task Purge(Func<IEnumerable<SessionInfo>> sessions, params Movie[] unlinked)
+    private Task Purge(Func<IEnumerable<SessionInfo>> sessions, params Video[] more)
     {
-        BaseItem[] rows = [.. _playedRows, .. _otherRows, .. unlinked];
+        BaseItem[] items = [.. _playedRows, .. _otherRows, .. more];
         var library = Fake.Of<ILibraryManager>(
             (method, args) =>
             {
                 switch (method)
                 {
                     case nameof(ILibraryManager.GetItemList):
-                        return rows;
+                        return items;
                     case nameof(ILibraryManager.GetItemById):
-                        return new[] { _played, _other }.FirstOrDefault(f => f.Id.Equals(args[0]));
+                        return items
+                            .Concat([_played, _other])
+                            .FirstOrDefault(f => f.Id.Equals(args[0]));
                     case nameof(ILibraryManager.RerouteLinkedChildReferencesAsync):
                         return Task.FromResult(0);
                     case nameof(ILibraryManager.DeleteItem):
                         _deleted.Add(((BaseItem)args[0]!).Id);
+                        _onDelete();
                         return null;
                     default:
                         throw new NotSupportedException(method);
                 }
             }
         );
-        var persistence = Fake.Of<IItemPersistenceService>((_, _) => null);
-        var manager = new GelatoManager(
-            NullLoggerFactory.Instance,
-            null!,
-            null!,
-            persistence,
-            null!,
-            new MemoryCache(new MemoryCacheOptions()),
-            library,
-            null!,
-            null!,
-            Fake.Of<IUserManager>(
-                (_, _) => Array.Empty<Jellyfin.Database.Implementations.Entities.User>()
-            ),
-            null!,
-            null!,
-            null!,
-            null!,
-            null!
-        );
+        _manager = TestManager.Create(library, sessions);
+        // Both films were synced just now.
+        foreach (var film in new[] { _played, _other })
+            _manager.SetStreamSync(film.Id.ToString(), new StreamSyncResult(2));
         return new PurgeGelatoStreamsTask(
             library,
-            persistence,
-            Fake.Of<ISessionManager>((_, _) => sessions()),
+            Fake.Of<IItemPersistenceService>((_, _) => null),
             NullLogger<PurgeGelatoStreamsTask>.Instance,
-            manager
-        ).ExecuteAsync(new Progress<double>(), CancellationToken.None);
+            _manager
+        ).ExecuteAsync(new Progress<double>(), _cancel.Token);
     }
+
+    private StreamSyncState Mark(Movie film) => _manager.GetStreamSync(film.Id.ToString(), film.Id);
 
     private static IEnumerable<Guid> Ids(params IEnumerable<Movie>[] rows) =>
         rows.SelectMany(r => r).Select(r => r.Id).Order();
@@ -160,6 +140,61 @@ public class PurgeStreamsTests
     {
         await Purge(() => _deleted.Count == 0 ? [] : [Session(_other.Id)]);
         Assert.Equal(Ids(_playedRows), _deleted.Order());
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task An_episode_being_played_keeps_its_versions(bool reportsTheEpisode)
+    {
+        var episode = new Episode { Id = Guid.NewGuid() };
+        Episode[] rows = [EpisodeRow(episode), EpisodeRow(episode)];
+        await Purge(() => [Session(reportsTheEpisode ? episode.Id : rows[1].Id)], rows);
+        Assert.Equal(Ids(_playedRows, _otherRows), _deleted.Order());
+
+        static Episode EpisodeRow(Episode of)
+        {
+            var row = new Episode
+            {
+                Id = Guid.NewGuid(),
+                Path = "http://example.invalid/e.mkv",
+                ProviderIds = new Dictionary<string, string> { ["Stremio"] = "tt4:1:1" },
+                Tags = [GelatoManager.StreamTag],
+            };
+            row.SetPrimaryVersionId(of.Id);
+            return row;
+        }
+    }
+
+    [Fact]
+    public async Task Only_a_purged_title_is_looked_up_again_on_its_next_visit()
+    {
+        await Purge(Session(_played.Id));
+        Assert.Equal(StreamSyncState.Synced, Mark(_played));
+        Assert.Equal(StreamSyncState.Due, Mark(_other));
+    }
+
+    [Fact]
+    public async Task A_cancelled_purge_still_forgets_the_lookup_of_what_it_purged()
+    {
+        _onDelete = _cancel.Cancel;
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => Purge(Session(_played.Id)));
+        Assert.Single(_deleted);
+        Assert.Equal(StreamSyncState.Due, Mark(_other));
+        Assert.Equal(StreamSyncState.Synced, Mark(_played));
+    }
+
+    [Fact]
+    public async Task A_purge_that_ends_with_an_error_still_forgets_the_lookup_of_what_it_purged()
+    {
+        await Assert.ThrowsAsync<InvalidOperationException>(() =>
+            Purge(() =>
+                _deleted.Count == 0 ? [] : throw new InvalidOperationException("no sessions")
+            )
+        );
+        Assert.Equal(Ids(_playedRows), _deleted.Order());
+        Assert.Equal(StreamSyncState.Due, Mark(_played));
+        Assert.Equal(StreamSyncState.Synced, Mark(_other));
     }
 
     [Fact]

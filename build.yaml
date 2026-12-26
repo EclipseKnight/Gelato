@@ -131,5 +131,11 @@ changelog: >
   30 minutes. A cache entry that fails the same check when it is read is dropped and the file is
   probed again; on start, cached placeholders are dropped by the file size in their key.
   The stream purge keeps the versions of a title that is being played or paused, all of them,
-  since the player may switch to another one; the next purge takes them. If the sessions can't be
-  read, the purge stops instead of deleting what may be playing.
+  since the player may switch to another one; they go at the next purge after playback has ended.
+  If the sessions can't be read, the purge stops instead of deleting what may be playing. Only the
+  titles it purged are looked up again on their next visit, also when it stops halfway.
+  A new stream lookup and the tree sync leave what is being played or paused alone too. While a
+  user plays a title, a lookup of theirs keeps the versions the add-on no longer lists; another
+  user's lookup drops them from that user's list only. The tree sync keeps an added episode that is
+  being played, and its season. What was kept goes at the next lookup or tree sync after playback
+  has ended. If the sessions can't be read, nothing is removed.

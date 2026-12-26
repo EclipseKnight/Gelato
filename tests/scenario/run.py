@@ -1040,24 +1040,39 @@ def sc_placeholderprobe(jf, addon, c):
 
 
 def sc_purgeplaying(jf, addon, c):
-    """The stream purge keeps every version of a film a session is playing (paused counts), and removes them once it stopped."""
-    addon.stage = os.path.join(FIXTURES, "purgeplaying")
+    """The stream purge and a new lookup keep every version of a film a session is playing (paused counts), and remove them once it stopped."""
+    stage = os.path.join(jf.work, "purgeplaying-stage")
+    shutil.copytree(os.path.join(FIXTURES, "purgeplaying"), stage, dirs_exist_ok=True)
+    addon.stage = stage
     import_all(jf)
     films = {m["Name"]: m["Id"] for m in jf.items("Movie")}
     c.eq("films imported", sorted(films), ["Idle Film", "Played Film"])
     if len(films) != 2:
         return
 
-    def versions(film):
+    def versions(film, user=None):
         """Play syncs the streams; the details list them. The first one is listed with the film's own id."""
-        jf.call("POST", f"/Items/{films[film]}/PlaybackInfo?userId={jf.admin}", {})
-        item = jf.call("GET", f"/Items/{films[film]}?userId={jf.admin}")
+        user = user or jf.admin
+        jf.call("POST", f"/Items/{films[film]}/PlaybackInfo?userId={user}", {})
+        item = jf.call("GET", f"/Items/{films[film]}?userId={user}")
         return {ms.get("Name"): ms["Id"] for ms in item.get("MediaSources") or []}
 
     def left(rows):
         """The versions still in the library, of those with an id of their own: asking for one by it looks up no streams."""
         return [n for n in ("Stream B", "Stream C")
                 if jf.get_status(f"/Items/{rows[n]}?userId={jf.admin}", jf.token)[0] == 200]
+
+    def lookups():
+        return len([r for r in addon.requests if r.startswith("stream/movie/tt0000971")])
+
+    def forget_lookups():
+        """The next visit looks the streams up again: saving the settings clears what is remembered."""
+        set_config(jf)
+
+    def pick(version):
+        info = jf.call("POST", f"/Items/{films['Played Film']}/PlaybackInfo?userId={jf.admin}",
+                       {"MediaSourceId": played[version]})
+        return [ms["Id"] for ms in info.get("MediaSources") or []]
 
     def report(what, version, **extra):
         jf.call("POST", f"/Sessions/Playing{what}", {
@@ -1070,6 +1085,7 @@ def sc_purgeplaying(jf, addon, c):
     names, own = ["Stream A", "Stream B", "Stream C"], ["Stream B", "Stream C"]
     played, idle = versions("Played Film"), versions("Idle Film")
     c.eq("versions before the purge", (sorted(played), sorted(idle)), (names, names))
+    c.eq("another user's versions", sorted(versions("Played Film", jf.viewer)), names)
     if c.failures:
         return
     c.eq("each version found by its id", (left(played), left(idle)), (own, own))
@@ -1081,16 +1097,32 @@ def sc_purgeplaying(jf, addon, c):
     purge()
     c.eq("the paused film keeps its versions", left(played), own)
     c.eq("the other film's versions are gone", left(idle), [])
+    before = lookups()
+    c.eq("the paused film's versions after the purge", versions("Played Film"), played)
+    c.eq("the purge didn't forget the paused film's lookup", lookups() - before, 0)
 
-    # Switching to a version that wasn't played before the purge.
-    info = jf.call("POST", f"/Items/{films['Played Film']}/PlaybackInfo?userId={jf.admin}",
-                   {"MediaSourceId": played["Stream B"]})
-    c.eq("another version can be picked", [ms["Id"] for ms in info.get("MediaSources") or []], [played["Stream B"]])
-    report("/Progress", "Stream B")
+    # The add-on now lists B and a new D. Another user opens the film, then the same user does on a
+    # second device.
+    shutil.copy(os.path.join(stage, "answers", "b-and-d.json"), os.path.join(stage, "stream", "movie", "tt0000971.json"))
+    forget_lookups()
+    before = lookups()
+    c.eq("another user gets the listed versions only", sorted(versions("Played Film", jf.viewer)), ["Stream B", "Stream D"])
+    c.eq("their lookup keeps the versions of the paused film", left(played), own)
+    now = versions("Played Film")
+    c.eq("the player keeps every version and gets the new one", sorted(now), names + ["Stream D"])
+    c.eq("both users' visits looked the streams up", lookups() - before, 2)
+    c.eq("the version played still has the film's id", now.get("Stream A"), films["Played Film"])
+
+    # Switching to a version that is no longer listed and wasn't played before.
+    c.eq("another version can be picked", pick("Stream C"), [played["Stream C"]])
+    report("/Progress", "Stream C")
     purge()
     c.eq("the film keeps its versions after the switch", left(played), own)
 
-    report("/Stopped", "Stream B")
+    report("/Stopped", "Stream C")
+    forget_lookups()
+    c.eq("the next lookup after playback leaves the listed versions", sorted(versions("Played Film")), ["Stream B", "Stream D"])
+    c.eq("the version no longer listed is gone", left(played), ["Stream B"])
     purge()
     c.eq("the versions go once playback stopped", left(played), [])
     repeat_check(jf, c)
