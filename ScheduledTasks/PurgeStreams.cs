@@ -16,7 +16,8 @@ public sealed class PurgeGelatoStreamsTask(
 {
     public string Name => "Purge streams";
     public string Key => "PurgeGelatoStreamsTask";
-    public string Description => "Removes all stremio streams, except those of titles being played";
+    public string Description =>
+        "Removes all stremio streams, except those of titles being played or just opened";
     public string Category => "Gelato Maintenance";
 
     public IEnumerable<TaskTriggerInfo> GetDefaultTriggers()
@@ -73,11 +74,12 @@ public sealed class PurgeGelatoStreamsTask(
                     {
                         // Asked per title, right before it is purged: a purge can take a while.
                         // All its rows are kept, not only the one played: the player can switch to
-                        // the others. An error while reading the sessions ends the purge.
-                        if (manager.IsPlaying(group.Key, rows))
+                        // the others. So are those of a title someone has just opened: Play may
+                        // come any moment. An error while reading the sessions ends the purge.
+                        if (manager.IsPlayingOrOffered(group.Key, rows))
                         {
                             log.LogDebug(
-                                "Keeping {Count} stream(s) of {ItemId}: it is being played",
+                                "Keeping {Count} stream(s) of {ItemId}: it is being played or was just offered",
                                 rows.Length,
                                 group.Key
                             );
@@ -162,7 +164,7 @@ public sealed class PurgeGelatoStreamsTask(
         progress?.Report(100.0);
 
         log.LogInformation(
-            "stream purge completed: {Deleted} of {Total} stream(s) deleted, {Failed} failed, {Kept} kept (being played)",
+            "stream purge completed: {Deleted} of {Total} stream(s) deleted, {Failed} failed, {Kept} kept (being played or just offered)",
             done - failed - kept,
             total,
             failed,

@@ -289,11 +289,23 @@ public sealed class MediaSourceManagerDecorator(
                 .Where(s => !streamRowIds.Contains(s.Id))
                 .ToList();
 
-        var versions = streamRows
-            .Where(x =>
-                userId == Guid.Empty
-                || (x.GelatoData<List<Guid>>("userIds")?.Contains(userId) ?? false)
-            )
+        // Remembered as offered before the sources are built, which takes a while: a sync that
+        // ends meanwhile must not delete them.
+        var userRows =
+            userId == Guid.Empty || primary is null
+                ? streamRows
+                : manager.ArrangeVersions(
+                    primary.Id,
+                    userId,
+                    streamRows
+                        .Where(x =>
+                            x.GelatoData<List<Guid>>("userIds")?.Contains(userId) ?? false
+                        )
+                        .ToList(),
+                    offer: allowSync && isItemRead
+                );
+
+        var versions = userRows
             .Select(row =>
             {
                 var source = GetVersionInfo(row, MediaSourceType.Grouping, user);
@@ -429,10 +441,16 @@ public sealed class MediaSourceManagerDecorator(
     private static HashSet<string> GetStreamRowIds(IEnumerable<Video> rows) =>
         rows.Select(r => r.Id.ToString("N", CultureInfo.InvariantCulture)).ToHashSet();
 
-    /// <summary>The stream rows of the movie/episode this user has from an earlier sync.</summary>
+    /// <summary>
+    /// The stream rows of the movie/episode this user has from an earlier sync, and that a page
+    /// still lists.
+    /// </summary>
     private int CountUserStreamRows(Video? primary, Guid userId) =>
         GetStreamRows(primary)
-            .Count(r => r.GelatoData<List<Guid>>("userIds")?.Contains(userId) ?? false);
+            .Count(r =>
+                (r.GelatoData<List<Guid>>("userIds")?.Contains(userId) ?? false)
+                && !_manager.Value.IsNoLongerOffered(primary!.Id, userId, r.Id)
+            );
 
     /// <summary>
     /// Asks AIOStreams for the movie/episode's streams, saves them as its rows and marks the user's
@@ -796,6 +814,23 @@ public sealed class MediaSourceManagerDecorator(
             selected = SelectByIdOrFirst(sources, mediaSourceId);
             if (selected is null)
                 return sources;
+        }
+
+        // The player asks for this version next, and its session shows only once it plays: a sync
+        // meanwhile must leave it. Before the probe, which can take up to a minute.
+        if (
+            user is not null
+            && owner is Video { PrimaryVersionId: { } titleId }
+            && owner.HasStreamTag()
+            && _http.ReadRequest(ctx => ctx.IsPlaybackInfoAction(), false)
+        )
+        {
+            manager.OfferToPlay(
+                titleId,
+                user.Id,
+                owner.Id,
+                asFirst: Guid.TryParse(selected.Id, out var selectedId) && selectedId == titleId
+            );
         }
 
         // Ahead of playback only the source that was asked for is prepared. When the title's rows

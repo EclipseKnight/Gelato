@@ -241,6 +241,15 @@ class Jellyfin:
         self.call("POST", "/Auth/Keys?app=scenario")
         return next(k["AccessToken"] for k in self.call("GET", "/Auth/Keys")["Items"] if k["AppName"] == "scenario")
 
+    def exists(self, item_id):
+        """Asked for without its versions: a page that lists them counts as offering them."""
+        return self.get_status(f"/Items/{item_id}/ExternalIdInfos", self.token)[0] == 200
+
+    def forget_offered(self):
+        """A restart forgets which versions were offered (and looked up), as half an hour does."""
+        self.restart()
+        self.login()
+
     def get_status(self, path, token):
         req = urllib.request.Request(self.base + path, headers={"Authorization": f'MediaBrowser Token="{token}"'})
         try:
@@ -638,6 +647,7 @@ def sc_partiallookup(jf, addon, c):
         addon.delays.clear()
     c.true("the slow answer logged as a failed lookup",
            len([l for l in jf.all_log() if f'"{film}"' in l and "lookupFailed=True" in l]) == 3)
+    jf.forget_offered()
     c.eq("a fast full answer without B: B's version goes", play(), (1, ["Stream A"]))
     repeat_check(jf, c)
 
@@ -1058,9 +1068,8 @@ def sc_purgeplaying(jf, addon, c):
         return {ms.get("Name"): ms["Id"] for ms in item.get("MediaSources") or []}
 
     def left(rows):
-        """The versions still in the library, of those with an id of their own: asking for one by it looks up no streams."""
-        return [n for n in ("Stream B", "Stream C")
-                if jf.get_status(f"/Items/{rows[n]}?userId={jf.admin}", jf.token)[0] == 200]
+        """The versions still in the library, of those with an id of their own."""
+        return [n for n in ("Stream B", "Stream C") if jf.exists(rows[n])]
 
     def lookups():
         return len([r for r in addon.requests if r.startswith("stream/movie/tt0000971")])
@@ -1092,11 +1101,18 @@ def sc_purgeplaying(jf, addon, c):
     c.eq("the first version has the film's id", played["Stream A"], films["Played Film"])
 
     # The first version plays: the session names the film only.
-    report("", "Stream A")
-    report("/Progress", "Stream A", IsPaused=True)
+    def pause_first():
+        report("", "Stream A")
+        report("/Progress", "Stream A", IsPaused=True)
+
+    # Without what was just offered, so only the session keeps the versions.
+    jf.forget_offered()
+    pause_first()
     purge()
     c.eq("the paused film keeps its versions", left(played), own)
     c.eq("the other film's versions are gone", left(idle), [])
+    c.eq("the paused film's versions looked up again", versions("Played Film"), played)
+    purge()
     before = lookups()
     c.eq("the paused film's versions after the purge", versions("Played Film"), played)
     c.eq("the purge didn't forget the paused film's lookup", lookups() - before, 0)
@@ -1113,7 +1129,8 @@ def sc_purgeplaying(jf, addon, c):
     # The add-on now lists B and a new D. Another user opens the film, then the same user does on a
     # second device.
     shutil.copy(os.path.join(stage, "answers", "b-and-d.json"), os.path.join(stage, "stream", "movie", "tt0000971.json"))
-    forget_lookups()
+    jf.forget_offered()
+    pause_first()
     before = lookups()
     c.eq("another user gets the listed versions only", sorted(versions("Played Film", jf.viewer)), ["Stream B", "Stream D"])
     c.eq("their lookup keeps the versions of the paused film", left(played), own)
@@ -1129,13 +1146,100 @@ def sc_purgeplaying(jf, addon, c):
     c.eq("the film keeps its versions after the switch", left(played), own)
 
     report("/Stopped", "Stream C")
-    forget_lookups()
+    jf.forget_offered()
     now = versions("Played Film")
     c.eq("the next lookup after playback leaves the listed versions", sorted(now), ["Stream B", "Stream D"])
     c.eq("the first one listed now has the film's id", now.get("Stream B"), films["Played Film"])
     c.eq("the version no longer listed is gone", left(played), ["Stream B"])
+    jf.forget_offered()
     purge()
     c.eq("the versions go once playback stopped", left(played), [])
+    repeat_check(jf, c)
+
+
+def sc_offered(jf, addon, c):
+    """A version on a page someone has open still plays when the refresh that page started no longer lists it."""
+    stage = os.path.join(jf.work, "offered-stage")
+    shutil.copytree(os.path.join(FIXTURES, "purgeplaying"), stage, dirs_exist_ok=True)
+    addon.stage = stage
+    # 150 s with sound and a subtitle, made with the ffmpeg the Jellyfin image ships.
+    with open(os.path.join(stage, "film.srt"), "w") as fh:
+        fh.write("1\n00:00:01,000 --> 00:00:05,000\nHello\n")
+    subprocess.run(["docker", "run", "--rm", "-v", f"{stage}:/out", "--entrypoint", "/usr/lib/jellyfin-ffmpeg/ffmpeg",
+                    IMAGE, "-v", "error", "-y", "-f", "lavfi", "-i", "testsrc=s=160x90:r=5",
+                    "-f", "lavfi", "-i", "sine=f=440:sample_rate=48000", "-i", "/out/film.srt",
+                    "-map", "0:v", "-map", "1:a", "-map", "2:s", "-t", "150", "-c:v", "libx264", "-preset", "ultrafast",
+                    "-pix_fmt", "yuv420p", "-c:a", "aac", "-b:a", "32k", "-c:s", "srt", "/out/film.mkv"], check=True)
+    addon.media = {f"media/{n}.mkv": os.path.join(stage, "film.mkv") for n in "ABCD"}
+
+    def lists(names):
+        with open(os.path.join(stage, "stream", "movie", "tt0000971.json"), "w") as fh:
+            json.dump({"streams": [{"name": f"Stream {n}", "url": f"{addon.url}/media/{n}.mkv"} for n in names]}, fh)
+
+    lists("ABC")
+    set_config(jf, StreamTTL=5)
+    import_all(jf)
+    film = next(m["Id"] for m in jf.items("Movie") if m["Name"] == "Played Film")
+
+    def page(user=None):
+        """The versions the film's page lists, in order: (name, id)."""
+        item = jf.call("GET", f"/Items/{film}?userId={user or jf.admin}")
+        return [(ms.get("Name"), ms["Id"]) for ms in item.get("MediaSources") or []]
+
+    def play(source):
+        info = jf.call("POST", f"/Items/{film}/PlaybackInfo?userId={jf.admin}", {"MediaSourceId": source})
+        return [(ms.get("Name"), ms["Id"], len(ms.get("MediaStreams") or [])) for ms in info.get("MediaSources") or []]
+
+    def status(path):
+        try:
+            jf.call("GET", path, raw=True)
+            return 200
+        except urllib.error.HTTPError as e:
+            return e.code
+
+    def lookups_done():
+        return len([l for l in jf.all_log() if "SyncStreams finished" in l and "tt0000971" in l])
+
+    offered = page()
+    ids = dict(offered)
+    c.eq("the page lists the versions", [n for n, _ in offered], ["Stream A", "Stream B", "Stream C"])
+    if c.failures:
+        return
+    c.eq("the first one has the film's id", ids["Stream A"], film)
+    c.eq("the first and the last one probed", (play(film), play(ids["Stream C"])),
+         ([("Stream A", film, 3)], [("Stream C", ids["Stream C"], 3)]))
+    # What was offered so far doesn't count.
+    jf.forget_offered()
+
+    # The page opened later: its versions are answered at once, and the refresh behind it gets
+    # another list before anyone presses Play.
+    lists("DB")
+    before = lookups_done()
+    c.eq("the page is answered with the versions known", page(), offered)
+    end = time.time() + 60
+    while lookups_done() == before and time.time() < end:
+        time.sleep(0.5)
+    c.eq("one refresh ran behind it", lookups_done() - before, 1)
+
+    # What a player asks for.
+    row = ids["Stream C"]
+    c.eq("the playlist of a version no longer listed",
+         status(f"/Videos/{film}/master.m3u8?mediaSourceId={row}&playSessionId=offered&videoCodec=h264&audioCodec=aac"), 200)
+    c.eq("its subtitles", status(f"/Videos/{film}/{row}/Subtitles/2/0/Stream.vtt"), 200)
+    c.eq("its playback info", play(row), [("Stream C", row, 3)])
+    c.eq("the film's id plays the version it was offered for", play(film), [("Stream A", film, 3)])
+    c.eq("the page: that one first, then the listed ones, then the one kept",
+         [n for n, _ in page()], ["Stream A", "Stream D", "Stream B", "Stream C"])
+    c.eq("another user gets the listed ones only", [n for n, _ in page(jf.viewer)], ["Stream D", "Stream B"])
+    c.eq("purge task", jf.task("PurgeGelatoStreamsTask"), "Completed")
+    c.eq("the purge keeps them", jf.exists(row), True)
+
+    # Offered no longer: the next lookup takes them.
+    jf.forget_offered()
+    play(ids["Stream B"])
+    c.eq("then the next lookup leaves the listed ones", [n for n, _ in page()], ["Stream D", "Stream B"])
+    c.eq("the first one listed has the film's id", page()[0][1], film)
+    c.eq("the one kept is gone", jf.exists(row), False)
     repeat_check(jf, c)
 
 
@@ -1169,6 +1273,7 @@ SCENARIOS = {
     "unknownname": sc_unknownname,
     "placeholderprobe": sc_placeholderprobe,
     "purgeplaying": sc_purgeplaying,
+    "offered": sc_offered,
 }
 
 

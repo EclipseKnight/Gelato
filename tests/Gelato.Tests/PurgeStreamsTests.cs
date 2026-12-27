@@ -29,9 +29,12 @@ public class PurgeStreamsTests
     private readonly CancellationTokenSource _cancel = new();
     private Action _onDelete = () => { };
     private GelatoManager _manager = null!;
+    private readonly TestClock _clock = new();
+    private readonly OfferedVersions _offered;
 
     public PurgeStreamsTests()
     {
+        _offered = new OfferedVersions(_clock);
         _playedRows = [Row(_played), Row(_played)];
         _otherRows = [Row(_other), Row(_other)];
     }
@@ -85,7 +88,7 @@ public class PurgeStreamsTests
                 }
             }
         );
-        _manager = TestManager.Create(library, sessions);
+        _manager = TestManager.Create(library, sessions, offered: _offered);
         // Both films were synced just now.
         foreach (var film in new[] { _played, _other })
             _manager.SetStreamSync(film.Id.ToString(), new StreamSyncResult(2));
@@ -164,6 +167,21 @@ public class PurgeStreamsTests
             row.SetPrimaryVersionId(of.Id);
             return row;
         }
+    }
+
+    [Fact]
+    public async Task A_title_whose_versions_were_just_offered_is_kept_until_the_next_purge()
+    {
+        _offered.OfferToPlay(_played.Id, Guid.NewGuid(), _playedRows[0].Id, asFirst: true);
+        await Purge();
+        Assert.Equal(Ids(_otherRows), _deleted.Order());
+        Assert.Equal(StreamSyncState.Synced, Mark(_played));
+
+        // Nobody opened it again: no lookup removes the versions, the purge does.
+        _deleted.Clear();
+        _clock.Now += TimeSpan.FromMinutes(31);
+        await Purge();
+        Assert.Equal(Ids(_playedRows, _otherRows), _deleted.Order());
     }
 
     [Fact]

@@ -1,4 +1,5 @@
 using System.Text.Json;
+using Gelato.Services;
 using Gelato.Tests.Fakes;
 using MediaBrowser.Controller.Entities;
 using MediaBrowser.Controller.Entities.Movies;
@@ -14,7 +15,10 @@ using static Gelato.Tests.Fakes.TestManager;
 
 namespace Gelato.Tests;
 
-/// <summary>A stream lookup and the series tree sync delete nothing that is being played.</summary>
+/// <summary>
+/// A stream lookup and the series tree sync delete nothing that is being played, or that was just
+/// offered to someone who may press Play.
+/// </summary>
 [Collection(PluginTests.Name)]
 public sealed class SyncKeepsPlayingTests : IDisposable
 {
@@ -33,10 +37,13 @@ public sealed class SyncKeepsPlayingTests : IDisposable
     private readonly ILibraryManager _libraryManager;
     private readonly LogList _logs = new();
     private Func<IEnumerable<SessionInfo>> _sessions = () => [];
+    private readonly TestClock _clock = new();
+    private readonly OfferedVersions _offered;
 
     public SyncKeepsPlayingTests()
     {
         _addon = new FakeAddon(_addonFolder.FullName);
+        _offered = new OfferedVersions(_clock);
         _library[_film.Id] = _film;
         _libraryManager = Fake.Of<ILibraryManager>(
             (method, args) =>
@@ -95,7 +102,8 @@ public sealed class SyncKeepsPlayingTests : IDisposable
                     _library.Values.OfType<Movie>().Where(m => m.IsStream()).Reverse().ToList()
             ),
             _addon.BaseUrl,
-            _logs
+            _logs,
+            _offered
         );
 
     /// <summary>A lookup by the user, for which the add-on lists these streams.</summary>
@@ -126,6 +134,25 @@ public sealed class SyncKeepsPlayingTests : IDisposable
                 .Where(r => r.GelatoData<List<Guid>>("userIds")!.Contains(user))
                 .Select(r => r.GelatoData<string>("name")!),
         ];
+
+    /// <summary>The versions a page (or, not offering, a player's request) lists, in order.</summary>
+    private string[] Page(Guid user, bool offer = true) =>
+        [
+            .. Manager()
+                .ArrangeVersions(
+                    _film.Id,
+                    user,
+                    [
+                        .. _libraryManager
+                            .GetLinkedAlternateVersions(_film)
+                            .Where(r => r.GelatoData<List<Guid>>("userIds")!.Contains(user)),
+                    ],
+                    offer
+                )
+                .Select(r => r.GelatoData<string>("name")!),
+        ];
+
+    private void Wait(double minutes) => _clock.Now += TimeSpan.FromMinutes(minutes);
 
     private Video Row(string name) =>
         _library.Values.OfType<Video>().Single(r => r.GelatoData<string>("name") == name);
@@ -311,6 +338,182 @@ public sealed class SyncKeepsPlayingTests : IDisposable
         Assert.Equal(["A", "B", "C"], Versions(Player));
     }
 
+    [Fact]
+    public async Task A_version_just_offered_stays_when_the_next_lookup_no_longer_lists_it()
+    {
+        await Lookup(Player, "B", "A", "C");
+        Assert.Equal(["B", "A", "C"], Page(Player));
+        await Lookup(Player, "D", "B");
+
+        // The first version is played by the movie's id: it stays the one that was offered so.
+        // Then the listed ones, the kept ones last.
+        Assert.Equal(["B", "D", "A", "C"], Page(Player, offer: false));
+        Assert.Contains(
+            _logs.From(LogLevel.Information),
+            l => l.Contains("unlistedKept=2") && l.Contains("playing=False")
+        );
+    }
+
+    [Fact]
+    public async Task The_first_version_offered_stays_first_when_it_is_no_longer_listed()
+    {
+        await Lookup(Player, "A", "B", "C");
+        Page(Player);
+        await Lookup(Player, "D", "B");
+        Assert.Equal(["A", "D", "B", "C"], Page(Player, offer: false));
+        Assert.Equal(["A", "D", "B", "C"], Page(Player));
+
+        // Nobody pressed Play: the order the add-on lists, and not the kept ones.
+        Wait(31);
+        Assert.Equal(["D", "B"], Page(Player));
+    }
+
+    [Fact]
+    public async Task A_version_offered_long_ago_goes_at_the_next_lookup()
+    {
+        await Lookup(Player, "A", "B");
+        Page(Player);
+        Wait(31);
+        await Lookup(Player, "B");
+        Assert.Equal(["B"], Rows());
+    }
+
+    [Fact]
+    public async Task A_kept_version_goes_although_the_page_is_opened_before_every_lookup()
+    {
+        // As with a refresh in the background: the page is answered first, then the lookup runs.
+        await Lookup(Player, "A", "B");
+        Page(Player);
+        await Lookup(Player, "B");
+        Wait(20);
+        Assert.Equal(["A", "B"], Page(Player));
+        await Lookup(Player, "B");
+        Assert.Equal(["A", "B"], Rows());
+        Wait(20);
+        Assert.Equal(["B"], Page(Player));
+        await Lookup(Player, "B");
+        Assert.Equal(["B"], Rows());
+    }
+
+    [Fact]
+    public async Task A_version_listed_again_is_a_normal_one_again()
+    {
+        await Lookup(Player, "A", "B");
+        Page(Player);
+        await Lookup(Player, "B");
+        await Lookup(Player, "A", "B");
+        Wait(31);
+        Assert.Equal(["A", "B"], Page(Player));
+        await Lookup(Player, "B");
+        Assert.Equal(["A", "B"], Rows());
+    }
+
+    [Fact]
+    public async Task Another_viewers_lookup_leaves_the_versions_offered_to_someone()
+    {
+        await Lookup(Player, "A", "B", "C");
+        await Lookup(Viewer, "A", "B", "C");
+        Page(Player);
+        await Lookup(Viewer, "D", "B");
+        Assert.Equal(["D", "B"], Page(Viewer));
+        // The rows are shared, and so is their order: A is still first for whom it was offered to.
+        Assert.Equal("A", Page(Player, offer: false)[0]);
+        Assert.Equal(["A", "B", "C"], Page(Player, offer: false).Order());
+    }
+
+    [Fact]
+    public async Task What_was_offered_to_one_viewer_is_not_kept_for_another()
+    {
+        await Lookup(Viewer, "A", "B");
+        await Lookup(Player, "B");
+        Page(Player);
+        await Lookup(Viewer, "B");
+        Assert.Equal(["B"], Rows());
+    }
+
+    [Fact]
+    public async Task Playback_info_keeps_the_version_it_hands_out_only()
+    {
+        await Lookup(Player, "A", "B", "C");
+        Manager().OfferToPlay(_film.Id, Player, Row("C").Id, asFirst: false);
+        await Lookup(Player, "B");
+        Assert.Equal(["B", "C"], Page(Player, offer: false));
+        Assert.Equal(["B", "C"], Rows());
+    }
+
+    [Fact]
+    public async Task Playback_info_of_a_kept_version_keeps_it_longer()
+    {
+        await Lookup(Player, "A", "B");
+        Page(Player);
+        await Lookup(Player, "B");
+        Wait(29);
+        Manager().OfferToPlay(_film.Id, Player, Row("A").Id, asFirst: true);
+        Wait(29);
+        await Lookup(Player, "B");
+        Assert.Equal(["A", "B"], Page(Player, offer: false));
+    }
+
+    [Fact]
+    public async Task The_first_version_offered_stays_first_while_it_plays()
+    {
+        await Lookup(Player, "A", "B");
+        Page(Player);
+        await Lookup(Player, "D", "B");
+        _sessions = () => [Session(_film.Id, _film.Id.ToString("N"), userId: Player)];
+        Wait(90);
+        await Lookup(Player, "D", "B");
+        Assert.Equal("A", Page(Player, offer: false)[0]);
+        Assert.Equal("A", Page(Player)[0]);
+
+        _sessions = () => [];
+        Assert.Equal(["D", "B"], Page(Player));
+        await Lookup(Player, "D", "B");
+        Assert.Equal(["B", "D"], Rows());
+    }
+
+    [Fact]
+    public async Task A_double_that_was_offered_stays()
+    {
+        await Lookup(Player, "A");
+        var copy = new Movie
+        {
+            Id = Guid.NewGuid(),
+            Path = "http://example.invalid/A.mkv",
+            ProviderIds = _film.ProviderIds,
+            Tags = [GelatoManager.StreamTag],
+            ExternalId = Row("A").ExternalId,
+        };
+        copy.SetPrimaryVersionId(_film.Id);
+        _library[copy.Id] = copy;
+        foreach (var row in _library.Values.OfType<Movie>().Where(m => m.IsStream()))
+            Manager().OfferToPlay(_film.Id, Player, row.Id, asFirst: false);
+        await Lookup(Player, "A");
+        Assert.Equal(["A", "A"], Rows());
+
+        Wait(31);
+        await Lookup(Player, "A");
+        Assert.Equal(["A"], Rows());
+    }
+
+    [Fact]
+    public void Only_the_titles_offered_last_are_remembered()
+    {
+        var titles = Enumerable
+            .Range(0, OfferedVersions.MaxTitles + 1)
+            .Select(_ => Guid.NewGuid())
+            .ToList();
+        foreach (var title in titles)
+        {
+            Wait(0.001);
+            _offered.OfferToPlay(title, Player, Row1, asFirst: true);
+        }
+        Assert.False(_offered.IsOffered(titles[0]));
+        Assert.All(titles[1..], t => Assert.True(_offered.IsOffered(t)));
+    }
+
+    private static readonly Guid Row1 = Guid.NewGuid();
+
     private readonly Series _series = new() { Id = Guid.NewGuid(), Name = "Local Show" };
     private Season[] _seasons = [];
     private Episode[] _episodes = [];
@@ -374,6 +577,20 @@ public sealed class SyncKeepsPlayingTests : IDisposable
         CleanTree();
         Assert.Empty(Left(_episodes));
         Assert.Empty(Left(_seasons));
+    }
+
+    [Fact]
+    public void The_tree_clean_up_keeps_an_episode_whose_versions_were_just_offered()
+    {
+        AddTree();
+        Manager().OfferToPlay(_episodes[1].Id, Player, Guid.NewGuid(), asFirst: true);
+        CleanTree();
+        Assert.Equal([_episodes[1]], Left(_episodes));
+        Assert.Equal([_seasons[0]], Left(_seasons));
+
+        Wait(31);
+        CleanTree();
+        Assert.Empty(Left(_episodes));
     }
 
     [Fact]
