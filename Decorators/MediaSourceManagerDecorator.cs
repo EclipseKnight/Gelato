@@ -3,6 +3,7 @@ using System.Collections.Generic;
 using System.Globalization;
 using System.IO;
 using System.Linq;
+using Gelato.Filters;
 using Gelato.Providers;
 using Gelato.RemuxDb;
 using Gelato.Services;
@@ -98,9 +99,7 @@ public sealed class MediaSourceManagerDecorator(
     {
         var manager = _manager.Value;
         _log.LogDebug("GetStaticMediaSources {Id}", item.Id);
-        var userId =
-            user?.Id
-            ?? _http.ReadRequest(ctx => ctx.TryGetUserId(out var id) ? id : Guid.Empty, Guid.Empty);
+        var userId = RequestUserId(user);
 
         var cfg = GelatoPlugin.Instance!.GetConfig(userId);
         if (
@@ -292,18 +291,16 @@ public sealed class MediaSourceManagerDecorator(
         // Remembered as offered before the sources are built, which takes a while: a sync that
         // ends meanwhile must not delete them.
         var userRows =
-            userId == Guid.Empty || primary is null
-                ? streamRows
-                : manager.ArrangeVersions(
-                    primary.Id,
-                    userId,
-                    streamRows
-                        .Where(x =>
-                            x.GelatoData<List<Guid>>("userIds")?.Contains(userId) ?? false
-                        )
-                        .ToList(),
-                    offer: allowSync && isItemRead
-                );
+            primary is null ? streamRows
+            : userId == Guid.Empty ? FirstOfferedFirst(primary, streamRows)
+            : manager.ArrangeVersions(
+                primary.Id,
+                userId,
+                streamRows
+                    .Where(x => x.GelatoData<List<Guid>>("userIds")?.Contains(userId) ?? false)
+                    .ToList(),
+                offer: allowSync && isItemRead
+            );
 
         var versions = userRows
             .Select(row =>
@@ -418,6 +415,28 @@ public sealed class MediaSourceManagerDecorator(
                 ?.Split(',', StringSplitOptions.TrimEntries)
                 .Contains("MediaSources", StringComparer.OrdinalIgnoreCase) ?? false
         );
+
+    /// <summary>The user a call is for, or empty: Jellyfin's streaming requests pass none.</summary>
+    private Guid RequestUserId(User? user) =>
+        user?.Id
+        ?? _http.ReadRequest(ctx => ctx.TryGetUserId(out var id) ? id : Guid.Empty, Guid.Empty);
+
+    /// <summary>The version a request without a user gets under the movie/episode's id.</summary>
+    private Guid? FirstWithoutUser(Guid titleId) =>
+        _manager.Value.FirstWithoutUser(
+            titleId,
+            _http.ReadRequest(ctx => ctx.Request.Query["playSessionId"].FirstOrDefault(), null)
+        );
+
+    /// <summary>
+    /// Every user's rows, for a request without a user: the one it gets under the movie/episode's
+    /// id first, the others in the add-on's order.
+    /// </summary>
+    private List<Video> FirstOfferedFirst(Video primary, List<Video> rows)
+    {
+        var first = FirstWithoutUser(primary.Id);
+        return rows.OrderBy(r => r.Id != first).ToList();
+    }
 
     private static string SyncCacheKey(BaseItem item, Guid userId)
     {
@@ -670,10 +689,15 @@ public sealed class MediaSourceManagerDecorator(
             ctx => ctx.Items.TryGetValue("MediaSourceId", out var idObj) ? idObj as string : null,
             null
         );
+        // Which version the movie/episode's id plays depends on the user, or without one on what
+        // was offered: requests that get different ones don't share an answer.
+        var userId = RequestUserId(user);
         var key = string.Join(
             ':',
             item.Id.ToString("N", CultureInfo.InvariantCulture),
-            UserKey(user),
+            userId != Guid.Empty
+                ? userId
+                : FirstWithoutUser((item as Video)?.PrimaryVersionId ?? item.Id),
             sourceId?.ToLowerInvariant(),
             allowMediaProbe,
             enablePathSubstitution
@@ -728,10 +752,6 @@ public sealed class MediaSourceManagerDecorator(
         );
         return await task.ConfigureAwait(false);
     }
-
-    // Jellyfin's streaming requests pass no user, the declared type notwithstanding.
-    private static string? UserKey(User? user) =>
-        user?.Id.ToString("N", CultureInfo.InvariantCulture);
 
     /// <param name="requestedSourceId">The source to prepare; null reads it from the request.</param>
     /// <param name="preProbe">
@@ -831,6 +851,7 @@ public sealed class MediaSourceManagerDecorator(
                 owner.Id,
                 asFirst: Guid.TryParse(selected.Id, out var selectedId) && selectedId == titleId
             );
+            _http.HttpContext!.Items[PlaybackInfoFilter.OfferedKey] = (titleId, user.Id);
         }
 
         // Ahead of playback only the source that was asked for is prepared. When the title's rows

@@ -1,15 +1,25 @@
+using System.Security.Claims;
 using System.Text.Json;
+using Gelato.Decorators;
 using Gelato.Services;
 using Gelato.Tests.Fakes;
+using MediaBrowser.Controller;
+using MediaBrowser.Controller.Configuration;
 using MediaBrowser.Controller.Entities;
 using MediaBrowser.Controller.Entities.Movies;
 using MediaBrowser.Controller.Entities.TV;
 using MediaBrowser.Controller.Library;
+using MediaBrowser.Controller.LiveTv;
+using MediaBrowser.Controller.MediaSegments;
 using MediaBrowser.Controller.Persistence;
 using MediaBrowser.Controller.Session;
 using MediaBrowser.Model.Configuration;
+using MediaBrowser.Model.Entities;
 using MediaBrowser.Model.MediaInfo;
+using Microsoft.AspNetCore.Http;
+using Microsoft.AspNetCore.Mvc.Controllers;
 using Microsoft.Extensions.Logging;
+using Microsoft.Extensions.Logging.Abstractions;
 using Xunit;
 using static Gelato.Tests.Fakes.TestManager;
 
@@ -109,6 +119,12 @@ public sealed class SyncKeepsPlayingTests : IDisposable
     /// <summary>A lookup by the user, for which the add-on lists these streams.</summary>
     private async Task Lookup(Guid user, params string[] streams)
     {
+        await AddonLists(streams);
+        await Manager().SyncStreams(_film, user, CancellationToken.None);
+    }
+
+    private async Task AddonLists(params string[] streams)
+    {
         var folder = _addonFolder.CreateSubdirectory("stream/movie");
         await File.WriteAllTextAsync(
             Path.Combine(folder.FullName, "tt1.json"),
@@ -123,7 +139,6 @@ public sealed class SyncKeepsPlayingTests : IDisposable
                 }
             )
         );
-        await Manager().SyncStreams(_film, user, CancellationToken.None);
     }
 
     /// <summary>The versions the user is offered, in order.</summary>
@@ -151,6 +166,55 @@ public sealed class SyncKeepsPlayingTests : IDisposable
                 )
                 .Select(r => r.GelatoData<string>("name")!),
         ];
+
+    /// <summary>
+    /// The versions this Jellyfin action gets for the film, in order. Without a user: a stream
+    /// request without a token.
+    /// </summary>
+    private string[] Sources(string action, Guid user = default, string? playSession = null)
+    {
+        var context = new DefaultHttpContext();
+        context.SetEndpoint(
+            new Endpoint(
+                null,
+                new EndpointMetadataCollection(
+                    new ControllerActionDescriptor { ActionName = action }
+                ),
+                action
+            )
+        );
+        if (user != Guid.Empty)
+            context.User = new(new ClaimsIdentity([new Claim("Jellyfin-UserId", $"{user:N}")]));
+        if (playSession is not null)
+            context.Request.QueryString = QueryString.Create("playSessionId", playSession);
+
+        // Where Jellyfin would keep subtitle files: there are none.
+        BaseItem.ConfigurationManager = Fake.Of<IServerConfigurationManager>(
+            (_, _) => Fake.Of<IServerApplicationPaths>((_, _) => _addonFolder.FullName)
+        );
+        Video.RecordingsManager = Fake.Of<IRecordingsManager>((_, _) => null);
+        var manager = Manager();
+        var decorator = new MediaSourceManagerDecorator(
+            Fake.Of<IMediaSourceManager>(
+                (method, _) =>
+                    method == nameof(IMediaSourceManager.GetMediaStreams)
+                        ? Array.Empty<MediaStream>()
+                        : Array.Empty<MediaAttachment>()
+            ),
+            _libraryManager,
+            NullLogger<MediaSourceManagerDecorator>.Instance,
+            new HttpContextAccessor { HttpContext = context },
+            null!,
+            null!,
+            BaseItem.ConfigurationManager,
+            new Lazy<GelatoManager>(manager),
+            null!,
+            Fake.Of<IMediaSegmentManager>((_, _) => null),
+            null!,
+            null!
+        );
+        return [.. decorator.GetStaticMediaSources(_film, false).Select(s => s.Name ?? "")];
+    }
 
     private void Wait(double minutes) => _clock.Now += TimeSpan.FromMinutes(minutes);
 
@@ -470,6 +534,74 @@ public sealed class SyncKeepsPlayingTests : IDisposable
         Assert.Equal(["D", "B"], Page(Player));
         await Lookup(Player, "D", "B");
         Assert.Equal(["B", "D"], Rows());
+    }
+
+    [Fact]
+    public async Task A_stream_request_without_a_user_gets_the_first_version_offered()
+    {
+        // The film's id plays the first version: playback info described A.
+        await Lookup(Player, "A", "B", "C");
+        Page(Player);
+        await Lookup(Player, "B", "A", "C");
+        Assert.Equal(["A", "B", "C"], Sources("GetVideoStream", Player));
+        Assert.Equal(["A", "B", "C"], Sources("GetVideoStream"));
+    }
+
+    [Fact]
+    public async Task A_stream_request_without_a_user_gets_what_the_play_session_was_offered()
+    {
+        await Lookup(Player, "A", "B");
+        Page(Player);
+        await Lookup(Viewer, "B", "A");
+        Page(Viewer);
+        _offered.SetPlaySession(_film.Id, Player, "player");
+        _offered.SetPlaySession(_film.Id, Viewer, "viewer");
+        Assert.Equal(["A", "B"], Sources("GetVideoStream", playSession: "player"));
+        Assert.Equal(["B", "A"], Sources("GetVideoStream", playSession: "viewer"));
+
+        // Nothing says whose it is, and theirs differ: the order the add-on lists.
+        Assert.Equal(["B", "A"], Sources("GetVideoStream", playSession: "unknown"));
+        Assert.Equal(["B", "A"], Sources("GetVideoStream"));
+        await Lookup(Viewer, "C", "B", "A");
+        Assert.Equal("C", Sources("GetVideoStream")[0]);
+
+        // A file that is still being read keeps its version, also when no session shows it.
+        Wait(90);
+        Assert.Equal("A", Sources("GetVideoStream", playSession: "player")[0]);
+        Assert.Equal("C", Sources("GetVideoStream")[0]);
+    }
+
+    [Fact]
+    public async Task Without_a_user_only_what_was_offered_lately_or_plays_counts()
+    {
+        await Lookup(Viewer, "B", "A");
+        Page(Viewer);
+        Wait(31);
+        await Lookup(Player, "A", "B");
+        Page(Player);
+        await Lookup(Player, "B", "A");
+        Assert.Equal("A", Sources("GetVideoStream")[0]);
+
+        _sessions = () => [Session(_film.Id, _film.Id.ToString("N"), userId: Player)];
+        Wait(90);
+        Assert.Equal("A", Sources("GetVideoStream")[0]);
+
+        _sessions = () => throw new InvalidOperationException("no sessions");
+        Assert.Equal("B", Sources("GetVideoStream")[0]);
+    }
+
+    [Fact]
+    public async Task A_page_waits_for_the_lookup_when_every_version_is_only_kept_and_over()
+    {
+        await Lookup(Player, "A", "B");
+        Page(Player);
+        await Lookup(Player);
+        Assert.Equal(["A", "B"], Page(Player, offer: false));
+
+        Wait(31);
+        await AddonLists("D");
+        Assert.Equal(["D"], Sources("GetItem", Player));
+        Assert.Equal(["D"], Rows());
     }
 
     [Fact]

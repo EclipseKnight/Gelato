@@ -23,6 +23,12 @@ public sealed class OfferedVersions(TimeProvider? clock = null)
     /// <summary>Movies/episodes remembered; past it the ones offered longest ago are forgotten.</summary>
     public const int MaxTitles = 1000;
 
+    /// <summary>
+    /// Play sessions remembered per user and title: enough for a few devices, each of which starts
+    /// a new one when it switches a track, say.
+    /// </summary>
+    private const int MaxPlaySessions = 10;
+
     private sealed class Title
     {
         public DateTimeOffset LastOffered;
@@ -40,6 +46,9 @@ public sealed class OfferedVersions(TimeProvider? clock = null)
         /// <summary>The version offered under the movie/episode's own id, and when.</summary>
         public Guid First;
         public DateTimeOffset FirstOffered;
+
+        /// <summary>The play sessions of the user's last playback info answers.</summary>
+        public readonly List<string> PlaySessions = [];
     }
 
     private readonly TimeProvider _clock = clock ?? TimeProvider.System;
@@ -122,6 +131,62 @@ public sealed class OfferedVersions(TimeProvider? clock = null)
                 return;
             viewer.First = version;
             viewer.FirstOffered = _clock.GetUtcNow();
+        }
+    }
+
+    /// <summary>The play session a playback info answer gave the user for this title.</summary>
+    public void SetPlaySession(Guid titleId, Guid userId, string playSessionId)
+    {
+        lock (_lock)
+        {
+            var sessions = GetOrAdd(titleId, userId).PlaySessions;
+            sessions.Add(playSessionId);
+            if (sessions.Count > MaxPlaySessions)
+                sessions.RemoveAt(0);
+        }
+    }
+
+    /// <summary>
+    /// The version a request that names no user gets under the movie/episode's own id, or null for
+    /// the add-on's first one. A player may ask for the stream without a token, and must get the
+    /// version its playback info described.
+    /// </summary>
+    /// <remarks>
+    /// The play session tells whose request it is, for as long as it is remembered: what playback
+    /// info described doesn't change with time. Without one it is the version everybody has who
+    /// was offered one lately or plays the title. When theirs differ nothing says which is meant,
+    /// and the add-on's first version is as good a guess as any: it is what a new visitor gets,
+    /// and choosing one user's would only move the mistake to another.
+    /// </remarks>
+    /// <param name="playing">The users who play the title. Asked only when some time is over.</param>
+    public Guid? FirstWithoutUser(
+        Guid titleId,
+        string? playSessionId,
+        Func<IReadOnlySet<Guid>> playing
+    )
+    {
+        lock (_lock)
+        {
+            if (!_titles.TryGetValue(titleId, out var title))
+                return null;
+
+            var offered = title.Viewers.Where(v => v.Value.First != Guid.Empty).ToList();
+            if (
+                playSessionId is not null
+                && offered.Find(v => v.Value.PlaySessions.Contains(playSessionId)).Value
+                    is { } viewer
+            )
+            {
+                return viewer.First;
+            }
+
+            var players = new Lazy<IReadOnlySet<Guid>>(playing);
+            var firsts = offered
+                .Where(v => IsRecent(v.Value.FirstOffered) || players.Value.Contains(v.Key))
+                .Select(v => v.Value.First)
+                .Distinct()
+                .ToList();
+            return firsts.Count == 1 ? firsts[0] : null;
         }
     }
 

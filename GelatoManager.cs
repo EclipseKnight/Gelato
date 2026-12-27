@@ -1183,6 +1183,33 @@ public sealed class GelatoManager(
     public void OfferToPlay(Guid itemId, Guid userId, Guid rowId, bool asFirst) =>
         offered.OfferToPlay(itemId, userId, rowId, asFirst);
 
+    /// <summary>The play session a playback info answer gave the user (<see cref="OfferedVersions"/>).</summary>
+    public void SetPlaySession(Guid itemId, Guid userId, string playSessionId) =>
+        offered.SetPlaySession(itemId, userId, playSessionId);
+
+    /// <summary>
+    /// The version a request without a user gets under the movie/episode's id
+    /// (<see cref="OfferedVersions.FirstWithoutUser"/>).
+    /// </summary>
+    public Guid? FirstWithoutUser(Guid itemId, string? playSessionId)
+    {
+        return offered.FirstWithoutUser(itemId, playSessionId, PlayingUsers);
+
+        // A stream never fails over the sessions: unread ones say nothing about who plays.
+        IReadOnlySet<Guid> PlayingUsers()
+        {
+            try
+            {
+                return SessionsPlaying(itemId, null).Select(s => s.UserId).ToHashSet();
+            }
+            catch (Exception ex)
+            {
+                _log.LogWarning(ex, "Can't tell who is playing {Id}", itemId);
+                return new HashSet<Guid>();
+            }
+        }
+    }
+
     /// <summary>
     /// Whether the row is one the user's pages no longer list, there until the next lookup.
     /// </summary>

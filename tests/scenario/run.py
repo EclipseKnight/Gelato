@@ -1200,6 +1200,12 @@ def sc_offered(jf, addon, c):
     def lookups_done():
         return len([l for l in jf.all_log() if "SyncStreams finished" in l and "tt0000971" in l])
 
+    def refreshed(before):
+        end = time.time() + 60
+        while lookups_done() == before and time.time() < end:
+            time.sleep(0.5)
+        c.eq("one refresh ran behind the page", lookups_done() - before, 1)
+
     offered = page()
     ids = dict(offered)
     c.eq("the page lists the versions", [n for n, _ in offered], ["Stream A", "Stream B", "Stream C"])
@@ -1216,10 +1222,7 @@ def sc_offered(jf, addon, c):
     lists("DB")
     before = lookups_done()
     c.eq("the page is answered with the versions known", page(), offered)
-    end = time.time() + 60
-    while lookups_done() == before and time.time() < end:
-        time.sleep(0.5)
-    c.eq("one refresh ran behind it", lookups_done() - before, 1)
+    refreshed(before)
 
     # What a player asks for.
     row = ids["Stream C"]
@@ -1240,6 +1243,51 @@ def sc_offered(jf, addon, c):
     c.eq("then the next lookup leaves the listed ones", [n for n, _ in page()], ["Stream D", "Stream B"])
     c.eq("the first one listed has the film's id", page()[0][1], film)
     c.eq("the one kept is gone", jf.exists(row), False)
+
+    # The add-on lists the same versions in another order: the first one is still listed, but no
+    # longer first. Whatever a player sends along, it gets the version playback info described.
+    lists("BD")
+    time.sleep(6)  # StreamTTL
+    before = lookups_done()
+    first = page()
+    c.eq("the page before the new order", [n for n, _ in first], ["Stream D", "Stream B"])
+    refreshed(before)
+
+    def start(user):
+        """Playback info for the film's id: the version it describes, and the play session."""
+        info = jf.call("POST", f"/Items/{film}/PlaybackInfo?userId={user}", {"MediaSourceId": film})
+        return [ms.get("Name") for ms in info["MediaSources"]], info["PlaySessionId"]
+
+    def fetched(path, **headers):
+        """The version whose file the server fetches to answer the request."""
+        seen = len(addon.requests)
+        with urllib.request.urlopen(urllib.request.Request(jf.base + path, headers=headers), timeout=60) as r:
+            r.read()
+        return sorted({f"Stream {r[6]}" for r in addon.requests[seen:] if r.startswith("media/")})
+
+    stream = f"/Videos/{film}/stream?static=true&mediaSourceId={film}"
+    segment = (f"/Videos/{film}/hls1/main/0.ts?mediaSourceId={film}&deviceId=offered&videoCodec=h264&audioCodec=aac"
+               "&segmentContainer=ts&segmentLength=6&runtimeTicks=0&actualSegmentLengthTicks=60000000")
+    key = jf.api_key()
+    described, session = start(jf.admin)
+    c.eq("playback info for the film's id", described, ["Stream D"])
+    c.eq("a stream without a token", fetched(stream), described)
+    c.eq("a stream with the token in the header",
+         fetched(stream, Authorization=f'MediaBrowser Token="{jf.token}"'), described)
+    c.eq("a stream with the token in the query", fetched(f"{stream}&ApiKey={jf.token}"), described)
+    c.eq("subtitles without a token", fetched(f"/Videos/{film}/{film}/Subtitles/2/0/Stream.vtt"), described)
+    c.eq("a segment with an API key, which names no user",
+         fetched(f"{segment}&playSessionId=apikey&ApiKey={key}"), described)
+
+    # Another user is offered the new order: the play session says whose request it is.
+    page(jf.viewer)
+    theirs, their_session = start(jf.viewer)
+    c.eq("another user's playback info", theirs, ["Stream B"])
+    c.eq("a stream without a token, by the first user's play session",
+         fetched(f"{stream}&playSessionId={session}"), described)
+    c.eq("a stream without a token, by the other user's play session",
+         fetched(f"{stream}&playSessionId={their_session}"), theirs)
+    c.eq("a stream that names nobody gets the add-on's first version", fetched(stream), ["Stream B"])
     repeat_check(jf, c)
 
 
