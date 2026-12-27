@@ -142,3 +142,10 @@ changelog: >
   versions also keep their order, and new ones go last: the first version is played by the movie's
   own id, which a new order would give to another version. The order the add-on lists applies at
   the next lookup after playback.
+  The versions a page or a playback answer has just given to a user stay for 30 minutes too, when
+  a lookup no longer lists them: a refresh behind an open page deleted the version its player
+  asked for two seconds later, and Play failed. They are listed after the others, except the first
+  one: it stays the one played by the movie's own id for that user. A stream request without a
+  token gets that version too: its play session says whose it is, or everybody was offered the
+  same one. After that time they are not listed any more and go at the next lookup, stream purge
+  or tree sync. Kept in memory only.

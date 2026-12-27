@@ -39,7 +39,8 @@ public sealed class GelatoManager(
     ItemIdLookup idLookup,
     WatchStateMerge watchStateMerge,
     KitsuTitles kitsuTitles,
-    Lazy<ISessionManager> sessionManager
+    Lazy<ISessionManager> sessionManager,
+    OfferedVersions offered
 )
 {
     public const string StreamTag = "gelato-stream";
@@ -1139,6 +1140,82 @@ public sealed class GelatoManager(
     public bool IsPlaying(Guid itemId, IEnumerable<Video>? rows = null) =>
         SessionsPlaying(itemId, rows).Any();
 
+    /// <summary>
+    /// Whether the movie/episode is played (<see cref="IsPlaying"/>) or its versions were handed to
+    /// someone who may press Play any moment (<see cref="OfferedVersions"/>).
+    /// </summary>
+    public bool IsPlayingOrOffered(Guid itemId, IEnumerable<Video>? rows = null) =>
+        IsPlaying(itemId, rows) || offered.IsOffered(itemId);
+
+    /// <summary>
+    /// The user's versions in the order to list them (<see cref="OfferedVersions.Arrange"/>).
+    /// </summary>
+    /// <param name="offer">The answer is a page, whose versions are remembered as offered.</param>
+    public List<Video> ArrangeVersions(
+        Guid itemId,
+        Guid userId,
+        IReadOnlyCollection<Video> rows,
+        bool offer
+    )
+    {
+        var byId = rows.DistinctBy(r => r.Id).ToDictionary(r => r.Id);
+        return offered
+            .Arrange(itemId, userId, [.. byId.Keys], offer, IsPlayingNow)
+            .Select(id => byId[id])
+            .ToList();
+
+        // A page never fails over the sessions: as in a lookup, unread ones count as playing.
+        bool IsPlayingNow()
+        {
+            try
+            {
+                return IsPlaying(itemId, rows);
+            }
+            catch (Exception ex)
+            {
+                _log.LogWarning(ex, "Can't tell whether {Id} is being played", itemId);
+                return true;
+            }
+        }
+    }
+
+    /// <summary>A playback info answer hands the user this version (<see cref="OfferedVersions"/>).</summary>
+    public void OfferToPlay(Guid itemId, Guid userId, Guid rowId, bool asFirst) =>
+        offered.OfferToPlay(itemId, userId, rowId, asFirst);
+
+    /// <summary>The play session a playback info answer gave the user (<see cref="OfferedVersions"/>).</summary>
+    public void SetPlaySession(Guid itemId, Guid userId, string playSessionId) =>
+        offered.SetPlaySession(itemId, userId, playSessionId);
+
+    /// <summary>
+    /// The version a request without a user gets under the movie/episode's id
+    /// (<see cref="OfferedVersions.FirstWithoutUser"/>).
+    /// </summary>
+    public Guid? FirstWithoutUser(Guid itemId, string? playSessionId)
+    {
+        return offered.FirstWithoutUser(itemId, playSessionId, PlayingUsers);
+
+        // A stream never fails over the sessions: unread ones say nothing about who plays.
+        IReadOnlySet<Guid> PlayingUsers()
+        {
+            try
+            {
+                return SessionsPlaying(itemId, null).Select(s => s.UserId).ToHashSet();
+            }
+            catch (Exception ex)
+            {
+                _log.LogWarning(ex, "Can't tell who is playing {Id}", itemId);
+                return new HashSet<Guid>();
+            }
+        }
+    }
+
+    /// <summary>
+    /// Whether the row is one the user's pages no longer list, there until the next lookup.
+    /// </summary>
+    public bool IsNoLongerOffered(Guid itemId, Guid userId, Guid rowId) =>
+        offered.IsOver(itemId, userId, rowId);
+
     /// <summary>The sessions <see cref="IsPlaying"/> is about.</summary>
     private IEnumerable<SessionInfo> SessionsPlaying(Guid itemId, IEnumerable<Video>? rows)
     {
@@ -1537,12 +1614,15 @@ public sealed class GelatoManager(
         // all versions of a user who plays the title: a player on the first one names only the
         // movie/episode, and it can switch to the others. While someone else plays it, this user
         // still loses the ones no longer listed, except a row nobody else has: that would delete
-        // it. What is kept goes at the next lookup after playback.
+        // it. What is kept goes at the next lookup after playback. A version just offered to this
+        // user stays as well: the player may be about to ask for it, and a session only shows once
+        // it plays. That one goes at the first lookup after OfferedVersions.KeptFor.
         var stale =
             StreamSyncPolicy.RemovesUnlistedVersions(lookupFailed) && !playedByUser
                 ? unlisted
                     .Where(m =>
-                        !playing || m.GelatoData<List<Guid>>("userIds") is { Count: > 1 }
+                        (!playing || m.GelatoData<List<Guid>>("userIds") is { Count: > 1 })
+                        && !offered.IsOffered(video.Id, userId, m.Id)
                     )
                     .ToList()
                 : [];
@@ -1556,9 +1636,20 @@ public sealed class GelatoManager(
 
         var toDelete = stale
             .Where(item => item.GelatoData<List<Guid>>("userIds") is { Count: 0 })
-            .Concat(playing ? [] : duplicates)
+            .Concat(playing ? [] : duplicates.Where(d => !offered.IsOffered(video.Id, d.Id)))
             .ToList();
         var toSave = stale.Except(toDelete).ToList();
+
+        // Not what stays because the lookup failed or the title plays: that says nothing about the
+        // version, or holds the order the player started with.
+        offered.SetListed(
+            video.Id,
+            userId,
+            newIds,
+            lookupFailed || playing
+                ? []
+                : unlisted.Concat(duplicates).Except(stale).Except(toDelete).Select(v => v.Id)
+        );
 
         // The first version is played by the movie's id, which a new order would give to another
         // one. So while the title plays, the listed rows go back to the places they had, and new
@@ -3087,7 +3178,8 @@ public sealed class GelatoManager(
 
     /// <summary>
     /// Removes the episodes and seasons Gelato added to a local series, except what is being
-    /// played. Returns false when the sessions couldn't be read: the episodes left then stay.
+    /// played or was just offered for playing. Returns false when the sessions couldn't be read:
+    /// the episodes left then stay.
     /// </summary>
     public bool CleanVirtualTreeItem(Series series, CancellationToken ct)
     {
@@ -3137,11 +3229,11 @@ public sealed class GelatoManager(
         {
             ct.ThrowIfCancellationRequested();
 
-            // Asked per episode, right before it goes. The next clean-up after playback takes it.
+            // Asked per episode, right before it goes. The next clean-up after that takes it.
             var playing = true;
             try
             {
-                playing = !sessionsRead || IsPlaying(ep.Id);
+                playing = !sessionsRead || IsPlayingOrOffered(ep.Id);
             }
             catch (Exception ex)
             {
@@ -3156,7 +3248,7 @@ public sealed class GelatoManager(
             if (playing)
             {
                 _log.LogDebug(
-                    "CleanVirtualTreeItem: keeping episode {Name} ({Id}), it is or may be being played",
+                    "CleanVirtualTreeItem: keeping episode {Name} ({Id}), it is or may be being played, or was just offered",
                     ep.Name,
                     ep.Id
                 );

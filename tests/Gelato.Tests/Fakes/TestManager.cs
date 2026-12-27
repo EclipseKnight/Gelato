@@ -1,6 +1,7 @@
 using Gelato.Config;
 using Gelato.Decorators;
 using Gelato.RemuxDb;
+using Gelato.Services;
 using MediaBrowser.Common.Configuration;
 using MediaBrowser.Controller.Entities;
 using MediaBrowser.Controller.Library;
@@ -37,7 +38,8 @@ public static class TestManager
         Func<IEnumerable<SessionInfo>> sessions,
         IItemRepository? repository = null,
         string addonUrl = "",
-        ILoggerFactory? logs = null
+        ILoggerFactory? logs = null,
+        OfferedVersions? offered = null
     )
     {
         // The movie folder is found in the cache, so no folder is made on disk.
@@ -71,7 +73,8 @@ public static class TestManager
             null!,
             null!,
             null!,
-            new Lazy<ISessionManager>(Fake.Of<ISessionManager>((_, _) => sessions()))
+            new Lazy<ISessionManager>(Fake.Of<ISessionManager>((_, _) => sessions())),
+            offered ?? new OfferedVersions()
         );
 
         var config = new PluginConfiguration
@@ -111,6 +114,14 @@ public static class TestManager
         session.PlayState.IsPaused = paused;
         return session;
     }
+}
+
+/// <summary>A clock that only moves when a test moves it.</summary>
+public sealed class TestClock : TimeProvider
+{
+    public DateTimeOffset Now { get; set; } = new(2026, 1, 1, 0, 0, 0, TimeSpan.Zero);
+
+    public override DateTimeOffset GetUtcNow() => Now;
 }
 
 /// <summary>Keeps what is logged, for tests that check it.</summary>

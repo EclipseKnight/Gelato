@@ -1,5 +1,7 @@
 using System.Reflection;
+using MediaBrowser.Model.MediaInfo;
 using Microsoft.AspNetCore.Http;
+using Microsoft.AspNetCore.Mvc;
 using Microsoft.AspNetCore.Mvc.Controllers;
 using Microsoft.AspNetCore.Mvc.Filters;
 
@@ -8,12 +10,19 @@ namespace Gelato.Filters;
 /// <summary>
 /// Captures media source id for playback request and save it for later reuse.
 /// Looks for both "MediaSourceId" and "RouteMediaSourceId", stores as "MediaSourceId".
+/// Remembers whose play session a playback info answer starts.
 /// </summary>
-public sealed class PlaybackInfoFilter : IAsyncActionFilter, IOrderedFilter
+public sealed class PlaybackInfoFilter(GelatoManager manager) : IAsyncActionFilter, IOrderedFilter
 {
     public int Order { get; init; } = 3;
 
     private const string ItemsKey = "MediaSourceId";
+
+    /// <summary>
+    /// Where the request keeps the movie/episode and the user its playback info answer is for.
+    /// </summary>
+    public const string OfferedKey = "GelatoOffered";
+
     private static readonly string[] InputKeys = ["MediaSourceId", "RouteMediaSourceId"];
 
     public async Task OnActionExecutionAsync(
@@ -24,23 +33,31 @@ public sealed class PlaybackInfoFilter : IAsyncActionFilter, IOrderedFilter
         if (ctx.ActionDescriptor is ControllerActionDescriptor cad)
             ctx.HttpContext.Items["actionName"] = cad.ActionName;
 
-        if (ctx.HttpContext.Items.ContainsKey(ItemsKey))
-        {
-            await next();
-            return;
-        }
-
         if (
-            TryFromArgs(ctx.ActionArguments, out var id)
-            || TryFromRoute(ctx, out id)
-            || TryFromQuery(ctx.HttpContext.Request, out id)
+            !ctx.HttpContext.Items.ContainsKey(ItemsKey)
+            && (
+                TryFromArgs(ctx.ActionArguments, out var id)
+                || TryFromRoute(ctx, out id)
+                || TryFromQuery(ctx.HttpContext.Request, out id)
+            )
         )
         {
             if (!string.IsNullOrWhiteSpace(id))
                 ctx.HttpContext.Items[ItemsKey] = id;
         }
 
-        await next();
+        var answer = await next();
+
+        // Jellyfin makes the play session after the sources were asked for.
+        if (
+            answer.Result
+                is ObjectResult { Value: PlaybackInfoResponse { PlaySessionId: { } playSessionId } }
+            && ctx.HttpContext.Items.TryGetValue(OfferedKey, out var offered)
+            && offered is (Guid itemId, Guid userId)
+        )
+        {
+            manager.SetPlaySession(itemId, userId, playSessionId);
+        }
     }
 
     private static bool TryFromArgs(IDictionary<string, object?> args, out string? id)
